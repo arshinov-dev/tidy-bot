@@ -1,0 +1,7 @@
+{
+  "admins": [
+  ],
+  "features": {
+    "pin_registration_enabled": true
+  }
+}
