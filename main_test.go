@@ -431,6 +431,131 @@ func TestRemoveUserFromDataDeletesUserWithoutScheduleChanges(t *testing.T) {
 	}
 }
 
+func TestGenerateCleaningScheduleAppendsBalancedWeeks(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{{WeekStart: "2026-08-31", Users: []int64{101, 202}}},
+		},
+	}
+	users := []User{{ID: 101}, {ID: 202}, {ID: 303}, {ID: 404}}
+	startDate := time.Date(2026, 9, 7, 0, 0, 0, 0, loc)
+
+	nextConfig, result, err := generateCleaningSchedule(config, users, startDate, 4, false, loc, noShuffleUserIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Replace {
+		t.Fatal("replace should be false")
+	}
+	if len(result.Generated) != 4 {
+		t.Fatalf("generated = %d, want 4", len(result.Generated))
+	}
+	if len(nextConfig.Cleaning.Schedule) != 5 {
+		t.Fatalf("schedule length = %d, want 5", len(nextConfig.Cleaning.Schedule))
+	}
+	if nextConfig.Cleaning.Schedule[1].WeekStart != "2026-09-07" {
+		t.Fatalf("first generated week = %+v, want 2026-09-07", nextConfig.Cleaning.Schedule[1])
+	}
+
+	seenPairs := make(map[string]bool)
+	for _, week := range result.Generated {
+		if len(week.Users) != 2 {
+			t.Fatalf("week = %+v, want two users", week)
+		}
+		if week.Users[0] == week.Users[1] {
+			t.Fatalf("week has duplicate users: %+v", week)
+		}
+		key := cleaningPairKey(week.Users[0], week.Users[1])
+		if seenPairs[key] {
+			t.Fatalf("pair %s repeated in generated weeks", key)
+		}
+		seenPairs[key] = true
+	}
+}
+
+func TestGenerateCleaningScheduleRejectsExistingWeekWithoutReplace(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{{WeekStart: "2026-09-07", Users: []int64{101, 202}}},
+		},
+	}
+	users := []User{{ID: 101}, {ID: 202}, {ID: 303}}
+	startDate := time.Date(2026, 9, 7, 0, 0, 0, 0, loc)
+
+	_, _, err := generateCleaningSchedule(config, users, startDate, 2, false, loc, noShuffleUserIDs)
+	if err == nil {
+		t.Fatal("expected existing week conflict")
+	}
+	if !strings.Contains(err.Error(), "уже есть в расписании") {
+		t.Fatalf("err = %v, want conflict", err)
+	}
+}
+
+func TestGenerateCleaningScheduleReplaceRemovesFutureWeeks(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-08-31", Users: []int64{101, 202}},
+				{WeekStart: "2026-09-07", Users: []int64{303, 404}},
+				{WeekStart: "2026-11-02", Users: []int64{101, 303}},
+			},
+		},
+	}
+	users := []User{{ID: 101}, {ID: 202}, {ID: 303}, {ID: 404}}
+	startDate := time.Date(2026, 9, 7, 0, 0, 0, 0, loc)
+
+	nextConfig, result, err := generateCleaningSchedule(config, users, startDate, 2, true, loc, noShuffleUserIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !result.Replace {
+		t.Fatal("replace should be true")
+	}
+	if len(result.Removed) != 2 {
+		t.Fatalf("removed = %d, want 2", len(result.Removed))
+	}
+	if len(result.Generated) != 2 {
+		t.Fatalf("generated = %d, want 2", len(result.Generated))
+	}
+	if len(nextConfig.Cleaning.Schedule) != 3 {
+		t.Fatalf("schedule length = %d, want 3", len(nextConfig.Cleaning.Schedule))
+	}
+	if nextConfig.Cleaning.Schedule[0].WeekStart != "2026-08-31" {
+		t.Fatalf("past week changed: %+v", nextConfig.Cleaning.Schedule[0])
+	}
+	if nextConfig.Cleaning.Schedule[1].WeekStart != "2026-09-07" || nextConfig.Cleaning.Schedule[2].WeekStart != "2026-09-14" {
+		t.Fatalf("generated weeks = %+v, want 2026-09-07 and 2026-09-14", nextConfig.Cleaning.Schedule[1:])
+	}
+}
+
+func TestParseGenerateScheduleArgs(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+
+	startDate, weekCount, replace, err := parseGenerateScheduleArgs([]string{"generate_schedule", "2026-09-07", "12", "replace", "confirm"}, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if startDate.Format("2006-01-02") != "2026-09-07" || weekCount != 12 || !replace {
+		t.Fatalf("parsed = %s %d %v, want 2026-09-07 12 true", startDate.Format("2006-01-02"), weekCount, replace)
+	}
+
+	if _, _, _, err := parseGenerateScheduleArgs([]string{"generate_schedule", "2026-09-08", "12"}, loc); err == nil {
+		t.Fatal("expected non-monday error")
+	}
+	if _, _, _, err := parseGenerateScheduleArgs([]string{"generate_schedule", "2026-09-07", "12", "oops"}, loc); err == nil {
+		t.Fatal("expected unknown argument error")
+	}
+}
+
+func noShuffleUserIDs(_ []int64) error {
+	return nil
+}
+
 func userIDsFromUsers(users []User) []int64 {
 	userIDs := make([]int64, 0, len(users))
 	for _, user := range users {

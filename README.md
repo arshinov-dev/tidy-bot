@@ -162,6 +162,8 @@ go run main.go
 /admin reset_users_except_me confirm
 /admin reset_users confirm
 /admin remove_user USER_ID confirm
+/admin generate_schedule YYYY-MM-DD WEEKS confirm
+/admin generate_schedule YYYY-MM-DD WEEKS replace confirm
 /admin reset_schedule confirm
 /admin export_schedule
 /admin import_schedule confirm
@@ -172,6 +174,8 @@ go run main.go
 `reset_users` очищает `users.json` полностью. Администраторы из `config.json` все равно смогут пользоваться ботом и заново сохранить себя через `/start`.
 
 `remove_user` удаляет одного пользователя из `users.json`. Если он был в неделях уборки, бот случайно выбирает замену из оставшихся зарегистрированных пользователей для каждой затронутой недели и отправляет участникам уведомления. Команда не удаляет пользователя из списка `admins` в `config.json`.
+
+`generate_schedule` автоматически составляет пары из зарегистрированных пользователей и добавляет недели уборки начиная с указанного понедельника. Без `replace` команда не трогает существующее расписание и остановится, если такая неделя уже есть. С `replace` бот удалит все недели начиная с указанной даты и пересоберет расписание заново.
 
 `reset_schedule` очищает все недели уборки в `config.json`, а также состояние отправленных уборочных напоминаний, назначений пакетов A/B и фотоотчетов в `tidy_state.json`.
 

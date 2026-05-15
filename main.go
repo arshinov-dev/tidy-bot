@@ -1431,6 +1431,8 @@ func showAdminTools(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) 
 		resetCleaningScheduleCommand(bot, msg, config)
 	case "remove_user":
 		removeUserCommand(bot, msg, args, config)
+	case "generate_schedule":
+		generateCleaningScheduleCommand(bot, msg, args, config)
 	case "export_schedule":
 		exportCleaningScheduleCommand(bot, msg, config)
 	case "import_schedule":
@@ -1450,6 +1452,8 @@ func adminToolsUsage() string {
 		"/admin reset_users_except_me confirm — сбросить всех пользователей, кроме себя",
 		"/admin reset_users confirm — сбросить всех пользователей",
 		"/admin remove_user USER_ID confirm — удалить пользователя и заменить его в расписании",
+		"/admin generate_schedule YYYY-MM-DD WEEKS confirm — сгенерировать недели уборки",
+		"/admin generate_schedule YYYY-MM-DD WEEKS replace confirm — пересобрать расписание с даты",
 		"/admin reset_schedule confirm — сбросить все недели уборки",
 		"/admin export_schedule — выгрузить расписание в Excel",
 		"/admin import_schedule confirm — импортировать расписание из Excel",
@@ -1706,6 +1710,313 @@ func notifyCleaningUserRemoval(bot *tgbotapi.BotAPI, changes []CleaningWeekChang
 			}
 		}
 	}
+}
+
+type CleaningScheduleGenerationResult struct {
+	Generated []CleaningWeek
+	Removed   []CleaningWeek
+	Replace   bool
+	StartDate time.Time
+	EndDate   time.Time
+}
+
+type userIDShuffler func([]int64) error
+
+func generateCleaningScheduleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, args []string, config Config) {
+	loc := cleaningLocation(config)
+	startDate, weekCount, replace, err := parseGenerateScheduleArgs(args, loc)
+	if err != nil {
+		sendMenuMessage(bot, msg, err.Error(), config)
+		return
+	}
+
+	confirmCommand := fmt.Sprintf("/admin generate_schedule %s %d", startDate.Format("2006-01-02"), weekCount)
+	if replace {
+		confirmCommand += " replace"
+	}
+	confirmCommand += " confirm"
+	if !hasConfirm(args) {
+		sendMenuMessage(bot, msg, adminConfirmText(confirmCommand), config)
+		return
+	}
+
+	nextConfig, result, err := generateCleaningSchedule(config, usersSnapshot(), startDate, weekCount, replace, loc, shuffleUserIDs)
+	if err != nil {
+		sendMenuMessage(bot, msg, err.Error(), config)
+		return
+	}
+
+	if err := saveConfig(nextConfig); err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err), config)
+		addAdminLog("WARN", "Не удалось сохранить config.json после generate_schedule")
+		return
+	}
+
+	setCurrentConfig(nextConfig)
+	clearCleaningRuntimeStateForWeeks(generationAffectedWeekStarts(result))
+
+	mode := "добавление"
+	if result.Replace {
+		mode = "замена"
+	}
+	addAdminLog("INFO", "Админ %d сгенерировал расписание уборки: %s, недель %d, удалено %d", msg.From.ID, mode, len(result.Generated), len(result.Removed))
+	sendMenuMessage(bot, msg, cleaningScheduleGenerationSummary(result), nextConfig)
+}
+
+func parseGenerateScheduleArgs(args []string, loc *time.Location) (time.Time, int, bool, error) {
+	if len(args) < 3 {
+		return time.Time{}, 0, false, fmt.Errorf("Используйте: /admin generate_schedule YYYY-MM-DD WEEKS confirm")
+	}
+
+	startDate, err := time.ParseInLocation("2006-01-02", args[1], loc)
+	if err != nil {
+		return time.Time{}, 0, false, fmt.Errorf("Неверная дата начала %q. Используйте YYYY-MM-DD", args[1])
+	}
+	if startDate.Weekday() != time.Monday {
+		return time.Time{}, 0, false, fmt.Errorf("Дата начала %s должна быть понедельником.", startDate.Format("2006-01-02"))
+	}
+
+	weekCount, err := strconv.Atoi(args[2])
+	if err != nil || weekCount <= 0 {
+		return time.Time{}, 0, false, fmt.Errorf("Количество недель должно быть положительным числом.")
+	}
+	if weekCount > 104 {
+		return time.Time{}, 0, false, fmt.Errorf("За один раз можно сгенерировать не больше 104 недель.")
+	}
+
+	replace := false
+	for _, arg := range args[3:] {
+		switch arg {
+		case "replace":
+			replace = true
+		case "confirm":
+		default:
+			return time.Time{}, 0, false, fmt.Errorf("Неизвестный аргумент %q. Используйте replace или confirm.", arg)
+		}
+	}
+	return startDate, weekCount, replace, nil
+}
+
+func generateCleaningSchedule(config Config, users []User, startDate time.Time, weekCount int, replace bool, loc *time.Location, shuffle userIDShuffler) (Config, CleaningScheduleGenerationResult, error) {
+	result := CleaningScheduleGenerationResult{
+		Replace:   replace,
+		StartDate: startDate,
+		EndDate:   startDate.AddDate(0, 0, 7*(weekCount-1)),
+	}
+	if weekCount <= 0 {
+		return config, result, fmt.Errorf("Количество недель должно быть положительным числом.")
+	}
+	if startDate.Weekday() != time.Monday {
+		return config, result, fmt.Errorf("Дата начала %s должна быть понедельником.", startDate.Format("2006-01-02"))
+	}
+	if shuffle == nil {
+		shuffle = shuffleUserIDs
+	}
+
+	userIDs := uniqueRegisteredUserIDs(users)
+	if len(userIDs) < 2 {
+		return config, result, fmt.Errorf("Для генерации расписания нужно минимум два зарегистрированных пользователя.")
+	}
+	if err := shuffle(userIDs); err != nil {
+		return config, result, err
+	}
+
+	generatedDates := make(map[string]bool, weekCount)
+	for i := 0; i < weekCount; i++ {
+		generatedDates[startDate.AddDate(0, 0, 7*i).Format("2006-01-02")] = true
+	}
+
+	nextConfig := cloneConfig(config)
+	preserved := make([]CleaningWeek, 0, len(nextConfig.Cleaning.Schedule))
+	for _, week := range nextConfig.Cleaning.Schedule {
+		weekDate, err := time.ParseInLocation("2006-01-02", week.WeekStart, loc)
+		if err == nil && replace && !weekDate.Before(startDate) {
+			result.Removed = append(result.Removed, cloneCleaningWeek(week))
+			continue
+		}
+		if !replace && generatedDates[week.WeekStart] {
+			return config, result, fmt.Errorf("Неделя %s уже есть в расписании. Используйте replace, если хотите пересобрать расписание с этой даты.", week.WeekStart)
+		}
+		preserved = append(preserved, week)
+	}
+
+	pairCounts := cleaningPairCounts(preserved)
+	generated := buildGeneratedCleaningWeeks(userIDs, startDate, weekCount, pairCounts)
+	nextConfig.Cleaning.Schedule = append(preserved, generated...)
+	sortCleaningSchedule(nextConfig.Cleaning.Schedule, loc)
+	result.Generated = generated
+	return nextConfig, result, nil
+}
+
+func uniqueRegisteredUserIDs(users []User) []int64 {
+	seen := make(map[int64]bool)
+	userIDs := make([]int64, 0, len(users))
+	for _, user := range users {
+		if user.ID == 0 || seen[user.ID] {
+			continue
+		}
+		seen[user.ID] = true
+		userIDs = append(userIDs, user.ID)
+	}
+	sort.Slice(userIDs, func(i, j int) bool {
+		return userIDs[i] < userIDs[j]
+	})
+	return userIDs
+}
+
+func shuffleUserIDs(userIDs []int64) error {
+	for i := len(userIDs) - 1; i > 0; i-- {
+		value, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return err
+		}
+		j := int(value.Int64())
+		userIDs[i], userIDs[j] = userIDs[j], userIDs[i]
+	}
+	return nil
+}
+
+func buildGeneratedCleaningWeeks(userIDs []int64, startDate time.Time, weekCount int, pairCounts map[string]int) []CleaningWeek {
+	order := make(map[int64]int, len(userIDs))
+	for i, userID := range userIDs {
+		order[userID] = i
+	}
+
+	assignmentCounts := make(map[int64]int, len(userIDs))
+	generated := make([]CleaningWeek, 0, weekCount)
+	for i := 0; i < weekCount; i++ {
+		leftID, rightID := chooseGeneratedCleaningPair(userIDs, assignmentCounts, pairCounts, order)
+		week := CleaningWeek{
+			WeekStart: startDate.AddDate(0, 0, 7*i).Format("2006-01-02"),
+			Users:     []int64{leftID, rightID},
+		}
+		generated = append(generated, week)
+		assignmentCounts[leftID]++
+		assignmentCounts[rightID]++
+		pairCounts[cleaningPairKey(leftID, rightID)]++
+	}
+	return generated
+}
+
+func chooseGeneratedCleaningPair(userIDs []int64, assignmentCounts map[int64]int, pairCounts map[string]int, order map[int64]int) (int64, int64) {
+	ordered := append([]int64(nil), userIDs...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		leftID := ordered[i]
+		rightID := ordered[j]
+		if assignmentCounts[leftID] != assignmentCounts[rightID] {
+			return assignmentCounts[leftID] < assignmentCounts[rightID]
+		}
+		return order[leftID] < order[rightID]
+	})
+
+	leftID := ordered[0]
+	rightID := ordered[1]
+	for _, candidateID := range ordered[1:] {
+		currentPairCount := pairCounts[cleaningPairKey(leftID, rightID)]
+		candidatePairCount := pairCounts[cleaningPairKey(leftID, candidateID)]
+		if candidatePairCount != currentPairCount {
+			if candidatePairCount < currentPairCount {
+				rightID = candidateID
+			}
+			continue
+		}
+		if assignmentCounts[candidateID] != assignmentCounts[rightID] {
+			if assignmentCounts[candidateID] < assignmentCounts[rightID] {
+				rightID = candidateID
+			}
+			continue
+		}
+		if order[candidateID] < order[rightID] {
+			rightID = candidateID
+		}
+	}
+	return leftID, rightID
+}
+
+func cleaningPairCounts(schedule []CleaningWeek) map[string]int {
+	counts := make(map[string]int)
+	for _, week := range schedule {
+		if len(week.Users) != 2 {
+			continue
+		}
+		counts[cleaningPairKey(week.Users[0], week.Users[1])]++
+	}
+	return counts
+}
+
+func cleaningPairKey(leftID, rightID int64) string {
+	if leftID > rightID {
+		leftID, rightID = rightID, leftID
+	}
+	return fmt.Sprintf("%d:%d", leftID, rightID)
+}
+
+func generationAffectedWeekStarts(result CleaningScheduleGenerationResult) []string {
+	weekStarts := make([]string, 0, len(result.Removed)+len(result.Generated))
+	for _, week := range result.Removed {
+		weekStarts = append(weekStarts, week.WeekStart)
+	}
+	for _, week := range result.Generated {
+		weekStarts = append(weekStarts, week.WeekStart)
+	}
+	return uniqueStrings(weekStarts)
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]bool)
+	unique := make([]string, 0, len(values))
+	for _, value := range values {
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		unique = append(unique, value)
+	}
+	return unique
+}
+
+func cleaningScheduleGenerationSummary(result CleaningScheduleGenerationResult) string {
+	mode := "добавлены новые недели"
+	if result.Replace {
+		mode = "расписание пересобрано с указанной даты"
+	}
+
+	lines := []string{
+		"Готово. Расписание уборки сгенерировано.",
+		fmt.Sprintf("Режим: %s.", mode),
+		fmt.Sprintf("Период: %s-%s.", result.StartDate.Format("02.01.2006"), result.EndDate.AddDate(0, 0, 5).Format("02.01.2006")),
+		fmt.Sprintf("Недель добавлено: %d.", len(result.Generated)),
+	}
+	if result.Replace {
+		lines = append(lines, fmt.Sprintf("Старых недель удалено: %d.", len(result.Removed)))
+	}
+	lines = append(lines, "Проверьте результат через /admin export_schedule или /calendar.")
+	return strings.Join(lines, "\n")
+}
+
+func clearCleaningRuntimeStateForWeeks(weekStarts []string) {
+	if len(weekStarts) == 0 {
+		return
+	}
+
+	stateMu.Lock()
+	defer stateMu.Unlock()
+
+	for _, weekStart := range weekStarts {
+		delete(appState.CleaningPackageAssignments, weekStart)
+		prefix := weekStart + ":"
+		for key := range appState.SentCleaningReminders {
+			if strings.HasPrefix(key, prefix) {
+				delete(appState.SentCleaningReminders, key)
+			}
+		}
+		for key := range appState.CleaningCompletionReports {
+			if strings.HasPrefix(key, prefix) {
+				delete(appState.CleaningCompletionReports, key)
+			}
+		}
+	}
+	saveAppStateLocked()
 }
 
 func resetCleaningScheduleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
