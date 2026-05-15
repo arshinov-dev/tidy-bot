@@ -1,7 +1,12 @@
 {
-  "admins": [
-  ],
+  "admins": [],
   "features": {
-    "pin_registration_enabled": true
+    "pin_registration_enabled": true,
+    "cleaning_reminders_enabled": true
+  },
+  "cleaning": {
+    "timezone": "Europe/Moscow",
+    "regulation_pdf_path": "cleaning_regulation.pdf",
+    "schedule": []
   }
 }

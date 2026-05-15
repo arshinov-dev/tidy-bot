@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
@@ -167,6 +168,12 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if !config.Features.PinRegistrationEnabled {
 		t.Fatal("default pin registration should be enabled")
 	}
+	if !config.Features.CleaningRemindersEnabled {
+		t.Fatal("default cleaning reminders should be enabled")
+	}
+	if config.Cleaning.Timezone != "Europe/Moscow" {
+		t.Fatalf("cleaning timezone = %q, want %q", config.Cleaning.Timezone, "Europe/Moscow")
+	}
 	if len(config.Admins) != 0 {
 		t.Fatalf("admins = %v, want empty", config.Admins)
 	}
@@ -206,6 +213,9 @@ func TestLoadConfigFromWorkingDirectory(t *testing.T) {
 	if len(config.Admins) != 2 || config.Admins[0] != 101 || config.Admins[1] != 202 {
 		t.Fatalf("admins = %v, want [101 202]", config.Admins)
 	}
+	if config.Cleaning.Timezone != "Europe/Moscow" {
+		t.Fatalf("cleaning timezone = %q, want default %q", config.Cleaning.Timezone, "Europe/Moscow")
+	}
 }
 
 func TestIsRegisteredAllowsAdmins(t *testing.T) {
@@ -215,6 +225,61 @@ func TestIsRegisteredAllowsAdmins(t *testing.T) {
 
 	if !isRegistered(101, config) {
 		t.Fatal("admin should be treated as registered")
+	}
+}
+
+func TestAdminLogsText(t *testing.T) {
+	oldState := appState
+	appState = AppState{
+		AdminLogs: []AdminLogEntry{
+			{Time: "2026-05-15 10:00:00", Level: "INFO", Message: "Первое событие"},
+			{Time: "2026-05-15 10:01:00", Level: "WARN", Message: "Второе событие"},
+		},
+	}
+	t.Cleanup(func() {
+		appState = oldState
+	})
+
+	text := adminLogsText(1)
+	if strings.Contains(text, "Первое событие") {
+		t.Fatalf("text = %q, should only show latest event", text)
+	}
+	if !strings.Contains(text, "Второе событие") {
+		t.Fatalf("text = %q, want latest event", text)
+	}
+}
+
+func TestAddAdminLogKeepsLimit(t *testing.T) {
+	dir := t.TempDir()
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(oldWD); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	oldState := appState
+	appState = AppState{}
+	t.Cleanup(func() {
+		appState = oldState
+	})
+
+	for i := 0; i < maxAdminLogEntries+5; i++ {
+		addAdminLog("info", "event %d", i)
+	}
+
+	if len(appState.AdminLogs) != maxAdminLogEntries {
+		t.Fatalf("admin logs length = %d, want %d", len(appState.AdminLogs), maxAdminLogEntries)
+	}
+	if appState.AdminLogs[0].Message != "event 5" {
+		t.Fatalf("first log = %q, want %q", appState.AdminLogs[0].Message, "event 5")
 	}
 }
 
@@ -378,6 +443,587 @@ func TestShowHelpUsesAdminCommandsForAdmins(t *testing.T) {
 	if strings.Contains(helpText(isAdmin(202, config)), "/list") {
 		t.Fatal("regular user should receive regular help")
 	}
+}
+
+func TestDueCleaningReminderJobs(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{
+					WeekStart: "2026-05-18",
+					Users:     []int64{101, 202},
+				},
+			},
+		},
+	}
+
+	tests := []struct {
+		name    string
+		now     time.Time
+		wantKey string
+	}{
+		{
+			name:    "week before",
+			now:     time.Date(2026, 5, 11, 13, 10, 30, 0, loc),
+			wantKey: "week_before",
+		},
+		{
+			name:    "three days before",
+			now:     time.Date(2026, 5, 15, 13, 10, 0, 0, loc),
+			wantKey: "three_days_before",
+		},
+		{
+			name:    "day before",
+			now:     time.Date(2026, 5, 17, 13, 10, 0, 0, loc),
+			wantKey: "day_before",
+		},
+		{
+			name:    "week start",
+			now:     time.Date(2026, 5, 18, 8, 0, 0, 0, loc),
+			wantKey: "week_start",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jobs := dueCleaningReminderJobs(config, tt.now, loc)
+			if len(jobs) != 2 {
+				t.Fatalf("jobs length = %d, want 2", len(jobs))
+			}
+			if jobs[0].Reminder.Key != tt.wantKey || jobs[1].Reminder.Key != tt.wantKey {
+				t.Fatalf("job keys = %q and %q, want %q", jobs[0].Reminder.Key, jobs[1].Reminder.Key, tt.wantKey)
+			}
+			if jobs[0].UserID != 101 || jobs[0].PartnerID != 202 {
+				t.Fatalf("first job = %+v, want user 101 and partner 202", jobs[0])
+			}
+			if jobs[1].UserID != 202 || jobs[1].PartnerID != 101 {
+				t.Fatalf("second job = %+v, want user 202 and partner 101", jobs[1])
+			}
+		})
+	}
+}
+
+func TestDueCleaningReminderJobsSkipsOtherMinute(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{
+					WeekStart: "2026-05-18",
+					Users:     []int64{101, 202},
+				},
+			},
+		},
+	}
+
+	now := time.Date(2026, 5, 11, 13, 11, 0, 0, loc)
+	if jobs := dueCleaningReminderJobs(config, now, loc); len(jobs) != 0 {
+		t.Fatalf("jobs length = %d, want 0", len(jobs))
+	}
+}
+
+func TestCleaningReminderTextIncludesPartner(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{
+				ID:       202,
+				Username: "partner",
+				Name:     "Partner",
+			},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	loc := mustLocation(t, "Europe/Moscow")
+	job := CleaningReminderJob{
+		Reminder:      CleaningReminder{Key: "week_start"},
+		Week:          CleaningWeek{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+		WeekStartDate: time.Date(2026, 5, 18, 0, 0, 0, 0, loc),
+		UserID:        101,
+		PartnerID:     202,
+	}
+
+	text := cleaningReminderText(job)
+	if !strings.Contains(text, "@partner") {
+		t.Fatalf("text = %q, want partner username", text)
+	}
+	if strings.Contains(text, "@partner (202)") {
+		t.Fatalf("text = %q, should not show partner id in user-facing reminder", text)
+	}
+	if !strings.Contains(text, "18.05-23.05") {
+		t.Fatalf("text = %q, want cleaning week range", text)
+	}
+}
+
+func TestCalendarTextForUserShowsPersonalScheduleOnly(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{ID: 101, Username: "alice", Name: "Alice"},
+			{ID: 202, Username: "bob", Name: "Bob"},
+			{ID: 303, Username: "charlie", Name: "Charlie"},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{202, 303}},
+			},
+		},
+	}
+
+	text := calendarText(101, false, config, time.Date(2026, 5, 15, 12, 0, 0, 0, loc), loc)
+	if strings.Contains(text, "Ближайшая неделя уборки") {
+		t.Fatalf("text = %q, user calendar should not contain global nearest week section", text)
+	}
+	if strings.Contains(text, "@alice (101) + @bob (202)") {
+		t.Fatalf("text = %q, user calendar should not contain pair summary for own nearest week", text)
+	}
+	if !strings.Contains(text, "Ваша неделя уборки") {
+		t.Fatalf("text = %q, want personal week section", text)
+	}
+	if !strings.Contains(text, "18.05-23.05 — напарник: @bob") {
+		t.Fatalf("text = %q, want personal assignment", text)
+	}
+	if !strings.Contains(text, "других назначений пока нет") {
+		t.Fatalf("text = %q, want no other personal assignments message", text)
+	}
+}
+
+func TestCalendarTextShowsNextPersonalScheduleWithoutDuplicatingNearest(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{ID: 101, Username: "alice", Name: "Alice"},
+			{ID: 202, Username: "bob", Name: "Bob"},
+			{ID: 303, Username: "charlie", Name: "Charlie"},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{202, 303}},
+			},
+		},
+	}
+
+	text := calendarText(202, false, config, time.Date(2026, 5, 15, 12, 0, 0, 0, loc), loc)
+	if strings.Count(text, "18.05-23.05 — напарник: @alice") != 1 {
+		t.Fatalf("text = %q, should contain nearest personal assignment once", text)
+	}
+	if !strings.Contains(text, "25.05-30.05 — напарник: @charlie") {
+		t.Fatalf("text = %q, want next personal assignment", text)
+	}
+}
+
+func TestCalendarTextForAdminShowsGlobalNearestWeek(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{ID: 101, Username: "alice", Name: "Alice"},
+			{ID: 202, Username: "bob", Name: "Bob"},
+			{ID: 303, Username: "charlie", Name: "Charlie"},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{202, 303}},
+			},
+		},
+	}
+
+	text := calendarText(303, true, config, time.Date(2026, 5, 15, 12, 0, 0, 0, loc), loc)
+	if !strings.Contains(text, "Ближайшая неделя уборки") {
+		t.Fatalf("text = %q, want nearest week section for admin", text)
+	}
+	if !strings.Contains(text, "@alice (101) + @bob (202)") {
+		t.Fatalf("text = %q, want global nearest assignment", text)
+	}
+	if !strings.Contains(text, "25.05-30.05 — напарник: @bob") {
+		t.Fatalf("text = %q, want admin's personal assignment", text)
+	}
+}
+
+func TestCalendarTextShowsOnlyThreeNextPersonalWeeks(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{ID: 101, Username: "alice", Name: "Alice"},
+			{ID: 202, Username: "bob", Name: "Bob"},
+			{ID: 303, Username: "charlie", Name: "Charlie"},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{101, 303}},
+				{WeekStart: "2026-06-01", Users: []int64{101, 202}},
+				{WeekStart: "2026-06-08", Users: []int64{101, 303}},
+				{WeekStart: "2026-06-15", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	text := calendarText(101, false, config, time.Date(2026, 5, 15, 12, 0, 0, 0, loc), loc)
+	if !strings.Contains(text, "25.05-30.05 — напарник: @charlie") {
+		t.Fatalf("text = %q, want first next assignment", text)
+	}
+	if !strings.Contains(text, "01.06-06.06 — напарник: @bob") {
+		t.Fatalf("text = %q, want second next assignment", text)
+	}
+	if !strings.Contains(text, "08.06-13.06 — напарник: @charlie") {
+		t.Fatalf("text = %q, want third next assignment", text)
+	}
+	if strings.Contains(text, "15.06-20.06") {
+		t.Fatalf("text = %q, should limit next assignments to 3", text)
+	}
+}
+
+func TestCalendarTextShowsNoPersonalSchedule(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	text := calendarText(303, false, config, time.Date(2026, 5, 15, 12, 0, 0, 0, loc), loc)
+	if !strings.Contains(text, "пока не назначены") {
+		t.Fatalf("text = %q, want no personal schedule message", text)
+	}
+}
+
+func TestUpcomingCleaningReminderEvents(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	events := upcomingCleaningReminderEvents(config, time.Date(2026, 5, 11, 13, 10, 30, 0, loc), loc, 2)
+	if len(events) != 2 {
+		t.Fatalf("events length = %d, want 2", len(events))
+	}
+	if events[0].Reminder.Key != "week_before" {
+		t.Fatalf("first event key = %q, want %q", events[0].Reminder.Key, "week_before")
+	}
+	if events[1].Reminder.Key != "three_days_before" {
+		t.Fatalf("second event key = %q, want %q", events[1].Reminder.Key, "three_days_before")
+	}
+}
+
+func TestCleaningDebugTextGroupsReminderEventsByWeek(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{ID: 101, Username: "alice", Name: "Alice"},
+			{ID: 202, Username: "bob", Name: "Bob"},
+			{ID: 303, Username: "charlie", Name: "Charlie"},
+			{ID: 404, Username: "diana", Name: "Diana"},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Features: FeatureConfig{
+			CleaningRemindersEnabled: true,
+		},
+		Cleaning: CleaningConfig{
+			Timezone: "Europe/Moscow",
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{303, 404}},
+			},
+		},
+	}
+
+	text := cleaningDebugText(config, time.Date(2026, 5, 15, 0, 0, 0, 0, loc), loc)
+	if !strings.Contains(text, "**Неделя 2026-05-18**") {
+		t.Fatalf("text = %q, want first week header", text)
+	}
+	if !strings.Contains(text, "**Неделя 2026-05-25**") {
+		t.Fatalf("text = %q, want second week header", text)
+	}
+	if !strings.Contains(text, "2026-05-15 13:10 — three_days_before — @alice (101) + @bob (202)") {
+		t.Fatalf("text = %q, want grouped first week event", text)
+	}
+	if !strings.Contains(text, "/debug_cleaning send YYYY-MM-DD week_start") {
+		t.Fatalf("text = %q, want test send command", text)
+	}
+}
+
+func TestCleaningReminderTestJobUsesRequesterWhenInPair(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	job, errText := cleaningReminderTestJob(config, "2026-05-18", "week_start", 202, loc)
+	if errText != "" {
+		t.Fatalf("errText = %q, want empty", errText)
+	}
+	if job.UserID != 202 || job.PartnerID != 101 {
+		t.Fatalf("job = %+v, want requester 202 and partner 101", job)
+	}
+}
+
+func TestCleaningReminderTestJobFallsBackToFirstPairMember(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	job, errText := cleaningReminderTestJob(config, "2026-05-18", "week_start", 303, loc)
+	if errText != "" {
+		t.Fatalf("errText = %q, want empty", errText)
+	}
+	if job.UserID != 101 || job.PartnerID != 202 {
+		t.Fatalf("job = %+v, want first pair member 101 and partner 202", job)
+	}
+}
+
+func TestShiftCleaningScheduleMovesTargetAndFollowingWeeks(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{303, 404}},
+				{WeekStart: "2026-06-01", Users: []int64{505, 606}},
+			},
+		},
+	}
+
+	nextConfig, shifts, err := shiftCleaningSchedule(config, "2026-05-25", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(shifts) != 2 {
+		t.Fatalf("shifts length = %d, want 2", len(shifts))
+	}
+	wantWeeks := []string{"2026-05-18", "2026-06-01", "2026-06-08"}
+	for i, want := range wantWeeks {
+		if nextConfig.Cleaning.Schedule[i].WeekStart != want {
+			t.Fatalf("schedule[%d].WeekStart = %q, want %q", i, nextConfig.Cleaning.Schedule[i].WeekStart, want)
+		}
+	}
+	if config.Cleaning.Schedule[1].WeekStart != "2026-05-25" {
+		t.Fatal("original config should not be mutated")
+	}
+}
+
+func TestShiftCleaningScheduleRequiresExistingWeek(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	if _, _, err := shiftCleaningSchedule(config, "2026-05-25", loc); err == nil {
+		t.Fatal("expected missing week error")
+	}
+}
+
+func TestSwapCleaningUsersSwapsWithReplacingUsersNearestWeek(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{303, 404}},
+				{WeekStart: "2026-06-01", Users: []int64{101, 505}},
+				{WeekStart: "2026-06-08", Users: []int64{303, 606}},
+			},
+		},
+	}
+
+	nextConfig, changes, err := swapCleaningUsers(config, "2026-05-18", 101, 303, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(changes) != 2 {
+		t.Fatalf("changes length = %d, want 2", len(changes))
+	}
+	if nextConfig.Cleaning.Schedule[0].Users[0] != 303 {
+		t.Fatalf("first week first user = %d, want 303", nextConfig.Cleaning.Schedule[0].Users[0])
+	}
+	if nextConfig.Cleaning.Schedule[1].Users[0] != 101 {
+		t.Fatalf("second week first user = %d, want 101", nextConfig.Cleaning.Schedule[1].Users[0])
+	}
+	if nextConfig.Cleaning.Schedule[2].Users[0] != 101 {
+		t.Fatalf("third week first user = %d, want unchanged 101", nextConfig.Cleaning.Schedule[2].Users[0])
+	}
+	if nextConfig.Cleaning.Schedule[3].Users[0] != 303 {
+		t.Fatalf("fourth week first user = %d, want unchanged 303", nextConfig.Cleaning.Schedule[3].Users[0])
+	}
+	if config.Cleaning.Schedule[0].Users[0] != 101 {
+		t.Fatal("original config should not be mutated")
+	}
+}
+
+func TestSwapCleaningUsersRejectsReplacingUserWithoutFutureWeek(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{404, 505}},
+			},
+		},
+	}
+
+	if _, _, err := swapCleaningUsers(config, "2026-05-18", 101, 303, loc); err == nil {
+		t.Fatal("expected missing replacing user week error")
+	}
+}
+
+func TestSwapCleaningUsersRejectsMissingUsers(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	if _, _, err := swapCleaningUsers(config, "2026-05-18", 303, 404, loc); err == nil {
+		t.Fatal("expected missing users error")
+	}
+}
+
+func TestCleaningReminderPreviewText(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{ID: 101, Username: "alice", Name: "Alice"},
+			{ID: 202, Username: "bob", Name: "Bob"},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	text := cleaningReminderPreviewText(config, "2026-05-18", "week_start", loc)
+	if !strings.Contains(text, "Для @alice (101)") {
+		t.Fatalf("text = %q, want first user preview", text)
+	}
+	if !strings.Contains(text, "Для @bob (202)") {
+		t.Fatalf("text = %q, want second user preview", text)
+	}
+	if !strings.Contains(text, "Неделя уборки началась") {
+		t.Fatalf("text = %q, want week start reminder text", text)
+	}
+}
+
+func TestCleaningReminderPreviewTextMentionsRegulationPDF(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			RegulationPDFPath: "cleaning_regulation.pdf",
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	text := cleaningReminderPreviewText(config, "2026-05-18", "week_start", loc)
+	if !strings.Contains(text, "PDF регламента будет отправлен отдельным файлом: cleaning_regulation.pdf") {
+		t.Fatalf("text = %q, want regulation pdf note", text)
+	}
+}
+
+func TestCleaningRegulationPDFPathOnlyForWeekStart(t *testing.T) {
+	config := Config{
+		Cleaning: CleaningConfig{
+			RegulationPDFPath: "cleaning_regulation.pdf",
+		},
+	}
+
+	path, ok := cleaningRegulationPDFPath(CleaningReminderJob{
+		Reminder: CleaningReminder{Key: "week_start"},
+	}, config)
+	if !ok {
+		t.Fatal("week_start reminder should include regulation pdf")
+	}
+	if path != "cleaning_regulation.pdf" {
+		t.Fatalf("path = %q, want %q", path, "cleaning_regulation.pdf")
+	}
+
+	if _, ok := cleaningRegulationPDFPath(CleaningReminderJob{
+		Reminder: CleaningReminder{Key: "day_before"},
+	}, config); ok {
+		t.Fatal("day_before reminder should not include regulation pdf")
+	}
+}
+
+func mustLocation(t *testing.T, name string) *time.Location {
+	t.Helper()
+
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loc
 }
 
 func testMessage(id int64, username, firstName string) *tgbotapi.Message {
