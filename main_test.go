@@ -174,6 +174,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if config.Cleaning.Timezone != "Europe/Moscow" {
 		t.Fatalf("cleaning timezone = %q, want %q", config.Cleaning.Timezone, "Europe/Moscow")
 	}
+	if config.Cleaning.PackageAPDFPath != "reglamentA.pdf" || config.Cleaning.PackageBPDFPath != "reglamentB.pdf" {
+		t.Fatalf("package pdf paths = %q and %q, want defaults", config.Cleaning.PackageAPDFPath, config.Cleaning.PackageBPDFPath)
+	}
 	if len(config.Admins) != 0 {
 		t.Fatalf("admins = %v, want empty", config.Admins)
 	}
@@ -216,6 +219,9 @@ func TestLoadConfigFromWorkingDirectory(t *testing.T) {
 	if config.Cleaning.Timezone != "Europe/Moscow" {
 		t.Fatalf("cleaning timezone = %q, want default %q", config.Cleaning.Timezone, "Europe/Moscow")
 	}
+	if config.Cleaning.PackageAPDFPath != "reglamentA.pdf" || config.Cleaning.PackageBPDFPath != "reglamentB.pdf" {
+		t.Fatalf("package pdf paths = %q and %q, want defaults", config.Cleaning.PackageAPDFPath, config.Cleaning.PackageBPDFPath)
+	}
 }
 
 func TestIsRegisteredAllowsAdmins(t *testing.T) {
@@ -225,6 +231,43 @@ func TestIsRegisteredAllowsAdmins(t *testing.T) {
 
 	if !isRegistered(101, config) {
 		t.Fatal("admin should be treated as registered")
+	}
+}
+
+func TestMainMenuKeyboardForUserAndAdmin(t *testing.T) {
+	userKeyboard := mainMenuKeyboard(false)
+	if !keyboardHasButton(userKeyboard, menuButtonCalendar) {
+		t.Fatalf("user keyboard should contain %q", menuButtonCalendar)
+	}
+	if !keyboardHasButton(userKeyboard, menuButtonPhotoReport) {
+		t.Fatalf("user keyboard should contain %q", menuButtonPhotoReport)
+	}
+	if keyboardHasButton(userKeyboard, menuButtonLogs) {
+		t.Fatalf("user keyboard should not contain %q", menuButtonLogs)
+	}
+
+	adminKeyboard := mainMenuKeyboard(true)
+	if !keyboardHasButton(adminKeyboard, menuButtonUsers) || !keyboardHasButton(adminKeyboard, menuButtonLogs) || !keyboardHasButton(adminKeyboard, menuButtonCleaningDebug) {
+		t.Fatal("admin keyboard should contain admin buttons")
+	}
+}
+
+func TestMenuMessageAddsKeyboardForRegisteredUser(t *testing.T) {
+	oldStore := store
+	store = Store{
+		Users: []User{{ID: 101, Username: "alice"}},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	message := menuMessage(101, 101, "hello", Config{})
+	keyboard, ok := message.ReplyMarkup.(tgbotapi.ReplyKeyboardMarkup)
+	if !ok {
+		t.Fatalf("reply markup type = %T, want ReplyKeyboardMarkup", message.ReplyMarkup)
+	}
+	if !keyboardHasButton(keyboard, menuButtonCalendar) {
+		t.Fatalf("keyboard should contain %q", menuButtonCalendar)
 	}
 }
 
@@ -520,6 +563,100 @@ func TestDueCleaningReminderJobsSkipsOtherMinute(t *testing.T) {
 	now := time.Date(2026, 5, 11, 13, 11, 0, 0, loc)
 	if jobs := dueCleaningReminderJobs(config, now, loc); len(jobs) != 0 {
 		t.Fatalf("jobs length = %d, want 0", len(jobs))
+	}
+}
+
+func TestCleaningPackageAssignmentGivesDifferentPackages(t *testing.T) {
+	week := CleaningWeek{WeekStart: "2026-05-18", Users: []int64{101, 202}}
+
+	assignment := newCleaningPackageAssignment(week, false)
+	firstPackage, ok := cleaningPackageForUser(assignment, 101)
+	if !ok {
+		t.Fatal("first user package missing")
+	}
+	secondPackage, ok := cleaningPackageForUser(assignment, 202)
+	if !ok {
+		t.Fatal("second user package missing")
+	}
+	if firstPackage != "A" || secondPackage != "B" {
+		t.Fatalf("packages = %q and %q, want A and B", firstPackage, secondPackage)
+	}
+
+	flipped := newCleaningPackageAssignment(week, true)
+	firstPackage, _ = cleaningPackageForUser(flipped, 101)
+	secondPackage, _ = cleaningPackageForUser(flipped, 202)
+	if firstPackage != "B" || secondPackage != "A" {
+		t.Fatalf("flipped packages = %q and %q, want B and A", firstPackage, secondPackage)
+	}
+}
+
+func TestCleaningPackagePDFPathForWeekStart(t *testing.T) {
+	config := Config{
+		Cleaning: CleaningConfig{
+			PackageAPDFPath: "reglamentA.pdf",
+			PackageBPDFPath: "reglamentB.pdf",
+		},
+	}
+
+	path, caption, ok := cleaningPackagePDFPath(CleaningReminderJob{
+		Reminder: CleaningReminder{Key: "week_start"},
+		Package:  "A",
+	}, config)
+	if !ok {
+		t.Fatal("package A pdf should be configured")
+	}
+	if path != "reglamentA.pdf" || caption != "Пакет уборки A" {
+		t.Fatalf("path/caption = %q/%q, want package A pdf", path, caption)
+	}
+
+	if _, _, ok := cleaningPackagePDFPath(CleaningReminderJob{
+		Reminder: CleaningReminder{Key: "day_before"},
+		Package:  "A",
+	}, config); ok {
+		t.Fatal("package pdf should only be sent on week_start")
+	}
+}
+
+func TestCleaningReminderTextIncludesPackageAndPhotoInstruction(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	job := CleaningReminderJob{
+		Reminder:      CleaningReminder{Key: "week_start"},
+		Week:          CleaningWeek{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+		WeekStartDate: time.Date(2026, 5, 18, 0, 0, 0, 0, loc),
+		UserID:        101,
+		PartnerID:     202,
+		Package:       "A",
+	}
+
+	text := cleaningReminderText(job)
+	if !strings.Contains(text, "Ваш пакет уборки: Пакет A.") {
+		t.Fatalf("text = %q, want package line", text)
+	}
+	if !strings.Contains(text, "фото заполненного листка") {
+		t.Fatalf("text = %q, want photo instruction", text)
+	}
+}
+
+func TestActiveCleaningAssignmentForUser(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+
+	assignment, ok := activeCleaningAssignmentForUser(config, 101, time.Date(2026, 5, 20, 12, 0, 0, 0, loc), loc)
+	if !ok {
+		t.Fatal("expected active assignment")
+	}
+	if assignment.Week.WeekStart != "2026-05-18" {
+		t.Fatalf("week start = %q, want 2026-05-18", assignment.Week.WeekStart)
+	}
+
+	if _, ok := activeCleaningAssignmentForUser(config, 101, time.Date(2026, 5, 24, 12, 0, 0, 0, loc), loc); ok {
+		t.Fatal("assignment should not be active after Saturday")
 	}
 }
 
@@ -1024,6 +1161,17 @@ func mustLocation(t *testing.T, name string) *time.Location {
 		t.Fatal(err)
 	}
 	return loc
+}
+
+func keyboardHasButton(keyboard tgbotapi.ReplyKeyboardMarkup, text string) bool {
+	for _, row := range keyboard.Keyboard {
+		for _, button := range row {
+			if button.Text == text {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func testMessage(id int64, username, firstName string) *tgbotapi.Message {

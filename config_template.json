@@ -7,6 +7,8 @@
   "cleaning": {
     "timezone": "Europe/Moscow",
     "regulation_pdf_path": "cleaning_regulation.pdf",
+    "package_a_pdf_path": "reglamentA.pdf",
+    "package_b_pdf_path": "reglamentB.pdf",
     "schedule": []
   }
 }

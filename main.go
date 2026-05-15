@@ -1,10 +1,12 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +25,12 @@ const envFileName = ".env"
 const botTokenEnv = "BOT_TOKEN"
 const registrationPinEnv = "REGISTRATION_PIN"
 const maxAdminLogEntries = 100
+const menuButtonCalendar = "Календарь"
+const menuButtonHelp = "Помощь"
+const menuButtonPhotoReport = "Фотоотчет"
+const menuButtonUsers = "Пользователи"
+const menuButtonLogs = "Логи"
+const menuButtonCleaningDebug = "Отладка уборки"
 
 type FeatureConfig struct {
 	PinRegistrationEnabled   bool `json:"pin_registration_enabled"`
@@ -32,6 +40,8 @@ type FeatureConfig struct {
 type CleaningConfig struct {
 	Timezone          string         `json:"timezone"`
 	RegulationPDFPath string         `json:"regulation_pdf_path"`
+	PackageAPDFPath   string         `json:"package_a_pdf_path"`
+	PackageBPDFPath   string         `json:"package_b_pdf_path"`
 	Schedule          []CleaningWeek `json:"schedule"`
 }
 
@@ -59,14 +69,35 @@ type Store struct {
 }
 
 type AppState struct {
-	SentCleaningReminders map[string]bool `json:"sent_cleaning_reminders"`
-	AdminLogs             []AdminLogEntry `json:"admin_logs"`
+	SentCleaningReminders      map[string]bool                      `json:"sent_cleaning_reminders"`
+	CleaningPackageAssignments map[string]CleaningPackageAssignment `json:"cleaning_package_assignments"`
+	CleaningCompletionReports  map[string]CleaningCompletionReport  `json:"cleaning_completion_reports"`
+	AdminLogs                  []AdminLogEntry                      `json:"admin_logs"`
 }
 
 type AdminLogEntry struct {
 	Time    string `json:"time"`
 	Level   string `json:"level"`
 	Message string `json:"message"`
+}
+
+type CleaningPackageAssignment struct {
+	WeekStart    string                `json:"week_start"`
+	UserPackages []CleaningUserPackage `json:"user_packages"`
+}
+
+type CleaningUserPackage struct {
+	UserID  int64  `json:"user_id"`
+	Package string `json:"package"`
+}
+
+type CleaningCompletionReport struct {
+	WeekStart         string `json:"week_start"`
+	UserID            int64  `json:"user_id"`
+	Package           string `json:"package"`
+	PhotoFileID       string `json:"photo_file_id"`
+	PhotoFileUniqueID string `json:"photo_file_unique_id"`
+	SubmittedAt       string `json:"submitted_at"`
 }
 
 type CleaningReminder struct {
@@ -82,6 +113,7 @@ type CleaningReminderJob struct {
 	WeekStartDate time.Time
 	UserID        int64
 	PartnerID     int64
+	Package       string
 }
 
 var (
@@ -136,11 +168,16 @@ func main() {
 	updates := bot.GetUpdatesChan(tgbotapi.NewUpdate(0))
 
 	for update := range updates {
-		if update.Message == nil || update.Message.Command() == "" {
-			continue // Игнорируем обычные сообщения
+		if update.Message == nil {
+			continue
 		}
 
 		config := getCurrentConfig()
+		if update.Message.Command() == "" {
+			handleNonCommandMessage(bot, update.Message, config)
+			continue
+		}
+
 		if isRegistered(update.Message.From.ID, config) {
 			rememberUser(update.Message)
 		}
@@ -164,7 +201,7 @@ func main() {
 				rejectNonAdmin(bot, update.Message)
 				continue
 			}
-			showAdminLogs(bot, update.Message)
+			showAdminLogs(bot, update.Message, config)
 		case "list":
 			if !isAdmin(update.Message.From.ID, config) {
 				rejectNonAdmin(bot, update.Message)
@@ -285,7 +322,9 @@ func defaultConfig() Config {
 			CleaningRemindersEnabled: true,
 		},
 		Cleaning: CleaningConfig{
-			Timezone: "Europe/Moscow",
+			Timezone:        "Europe/Moscow",
+			PackageAPDFPath: "reglamentA.pdf",
+			PackageBPDFPath: "reglamentB.pdf",
 		},
 	}
 }
@@ -399,7 +438,9 @@ func loadAppState() {
 	defer stateMu.Unlock()
 
 	appState = AppState{
-		SentCleaningReminders: make(map[string]bool),
+		SentCleaningReminders:      make(map[string]bool),
+		CleaningPackageAssignments: make(map[string]CleaningPackageAssignment),
+		CleaningCompletionReports:  make(map[string]CleaningCompletionReport),
 	}
 
 	data, err := os.ReadFile(stateFileName)
@@ -410,11 +451,19 @@ func loadAppState() {
 	if err := json.Unmarshal(data, &appState); err != nil {
 		log.Printf("Ошибка чтения %s: %v", stateFileName, err)
 		appState.SentCleaningReminders = make(map[string]bool)
+		appState.CleaningPackageAssignments = make(map[string]CleaningPackageAssignment)
+		appState.CleaningCompletionReports = make(map[string]CleaningCompletionReport)
 		return
 	}
 
 	if appState.SentCleaningReminders == nil {
 		appState.SentCleaningReminders = make(map[string]bool)
+	}
+	if appState.CleaningPackageAssignments == nil {
+		appState.CleaningPackageAssignments = make(map[string]CleaningPackageAssignment)
+	}
+	if appState.CleaningCompletionReports == nil {
+		appState.CleaningCompletionReports = make(map[string]CleaningCompletionReport)
 	}
 }
 
@@ -438,6 +487,12 @@ func addAdminLog(level, format string, args ...any) {
 
 	if appState.SentCleaningReminders == nil {
 		appState.SentCleaningReminders = make(map[string]bool)
+	}
+	if appState.CleaningPackageAssignments == nil {
+		appState.CleaningPackageAssignments = make(map[string]CleaningPackageAssignment)
+	}
+	if appState.CleaningCompletionReports == nil {
+		appState.CleaningCompletionReports = make(map[string]CleaningCompletionReport)
 	}
 
 	appState.AdminLogs = append(appState.AdminLogs, AdminLogEntry{
@@ -516,6 +571,53 @@ func rejectNonAdmin(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, "Эта команда доступна только администратору."))
 }
 
+func sendMenuMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string, config Config) {
+	message := menuMessage(msg.Chat.ID, msg.From.ID, text, config)
+	bot.Send(message)
+}
+
+func menuMessage(chatID, userID int64, text string, config Config) tgbotapi.MessageConfig {
+	message := tgbotapi.NewMessage(chatID, text)
+	if isRegistered(userID, config) {
+		message.ReplyMarkup = mainMenuKeyboard(isAdmin(userID, config))
+	}
+	return message
+}
+
+func registeredMenuMessage(chatID int64, text string, admin bool) tgbotapi.MessageConfig {
+	message := tgbotapi.NewMessage(chatID, text)
+	message.ReplyMarkup = mainMenuKeyboard(admin)
+	return message
+}
+
+func mainMenuKeyboard(admin bool) tgbotapi.ReplyKeyboardMarkup {
+	rows := [][]tgbotapi.KeyboardButton{
+		{
+			{Text: menuButtonCalendar},
+			{Text: menuButtonHelp},
+		},
+		{
+			{Text: menuButtonPhotoReport},
+		},
+	}
+
+	if admin {
+		rows = append(rows,
+			[]tgbotapi.KeyboardButton{
+				{Text: menuButtonUsers},
+				{Text: menuButtonLogs},
+			},
+			[]tgbotapi.KeyboardButton{
+				{Text: menuButtonCleaningDebug},
+			},
+		)
+	}
+
+	keyboard := tgbotapi.NewReplyKeyboard(rows...)
+	keyboard.InputFieldPlaceholder = "Выберите действие"
+	return keyboard
+}
+
 // Регистрация пользователя
 func registerUser(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, registrationPin string, config Config) {
 	admin := isAdmin(msg.From.ID, config)
@@ -531,10 +633,10 @@ func registerUser(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, registrationPin s
 				addAdminLog("INFO", "Профиль пользователя обновлен: %s", formatUserWithID(store.Users[i]))
 			}
 			if admin {
-				bot.Send(tgbotapi.NewMessage(msg.Chat.ID, "Вы администратор. Информация обновлена."))
+				bot.Send(registeredMenuMessage(msg.Chat.ID, "Вы администратор. Информация обновлена.", admin))
 				return
 			}
-			bot.Send(tgbotapi.NewMessage(msg.Chat.ID, "Вы уже зарегистрированы."))
+			bot.Send(registeredMenuMessage(msg.Chat.ID, "Вы уже зарегистрированы.", admin))
 			return
 		}
 	}
@@ -550,11 +652,11 @@ func registerUser(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, registrationPin s
 
 	if admin {
 		addAdminLog("INFO", "Администратор сохранен в users.json: %s", formatUserWithID(store.Users[len(store.Users)-1]))
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, "Вы администратор. Информация сохранена."))
+		bot.Send(registeredMenuMessage(msg.Chat.ID, "Вы администратор. Информация сохранена.", admin))
 		return
 	}
 	addAdminLog("INFO", "Пользователь зарегистрирован: %s", formatUserWithID(store.Users[len(store.Users)-1]))
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, "Регистрация прошла успешно"))
+	bot.Send(registeredMenuMessage(msg.Chat.ID, "Регистрация прошла успешно. Меню уже доступно внизу чата.", admin))
 }
 
 func canRegister(commandArguments, registrationPin string, config Config) bool {
@@ -597,6 +699,144 @@ func rememberUser(msg *tgbotapi.Message) {
 	store.Users = append(store.Users, userFromMessage(msg))
 	saveStore()
 	addAdminLog("INFO", "Пользователь сохранен: %s", formatUserWithID(store.Users[len(store.Users)-1]))
+}
+
+func handleNonCommandMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	if !isRegistered(msg.From.ID, config) {
+		rejectUnregistered(bot, msg, config)
+		return
+	}
+
+	rememberUser(msg)
+	if handleMenuButton(bot, msg, config) {
+		return
+	}
+	if len(msg.Photo) == 0 {
+		return
+	}
+	handleCleaningCompletionPhoto(bot, msg, config)
+}
+
+func handleMenuButton(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) bool {
+	switch strings.TrimSpace(msg.Text) {
+	case menuButtonCalendar:
+		showCalendar(bot, msg, config)
+	case menuButtonHelp:
+		showHelp(bot, msg, config)
+	case menuButtonPhotoReport:
+		sendMenuMessage(bot, msg, photoReportInstructionText(), config)
+	case menuButtonUsers:
+		if !isAdmin(msg.From.ID, config) {
+			rejectNonAdmin(bot, msg)
+			return true
+		}
+		showUsers(bot, msg, config)
+	case menuButtonLogs:
+		if !isAdmin(msg.From.ID, config) {
+			rejectNonAdmin(bot, msg)
+			return true
+		}
+		showAdminLogs(bot, msg, config)
+	case menuButtonCleaningDebug:
+		if !isAdmin(msg.From.ID, config) {
+			rejectNonAdmin(bot, msg)
+			return true
+		}
+		showCleaningDebug(bot, msg, config)
+	default:
+		return false
+	}
+	return true
+}
+
+func photoReportInstructionText() string {
+	return strings.Join([]string{
+		"Фотоотчет",
+		"После уборки отправьте сюда фото заполненного листка с галочками, датой и подписью.",
+		"Бот примет фото только в вашу активную неделю уборки и отправит его администраторам.",
+	}, "\n")
+}
+
+func handleCleaningCompletionPhoto(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	loc := cleaningLocation(config)
+	assignment, ok := activeCleaningAssignmentForUser(config, msg.From.ID, time.Now().In(loc), loc)
+	if !ok {
+		sendMenuMessage(bot, msg, "Фото получено, но сейчас у вас нет активной недели уборки. Если это отчет за другую неделю, отправьте его администратору.", config)
+		return
+	}
+
+	job := withCleaningPackage(CleaningReminderJob{
+		Reminder:      CleaningReminder{Key: "week_start"},
+		Week:          assignment.Week,
+		WeekStartDate: assignment.WeekStartDate,
+		UserID:        msg.From.ID,
+	})
+	photo := largestPhoto(msg.Photo)
+	report := CleaningCompletionReport{
+		WeekStart:         assignment.Week.WeekStart,
+		UserID:            msg.From.ID,
+		Package:           job.Package,
+		PhotoFileID:       photo.FileID,
+		PhotoFileUniqueID: photo.FileUniqueID,
+		SubmittedAt:       time.Now().In(loc).Format("2006-01-02 15:04:05"),
+	}
+	recordCleaningCompletionReport(report)
+	notifyAdminsCleaningCompletionPhoto(bot, msg, config, assignment, report)
+
+	addAdminLog("INFO", "Фото отчета уборки принято: неделя %s, пользователь %s, пакет %s", assignment.Week.WeekStart, formatUserByID(msg.From.ID), report.Package)
+	sendMenuMessage(bot, msg, strings.Join([]string{
+		"Фото отчета принято.",
+		fmt.Sprintf("Неделя: %s.", cleaningWeekRange(assignment.WeekStartDate)),
+		fmt.Sprintf("Пакет: %s.", cleaningPackageName(report.Package)),
+		"Администраторы получили фото для проверки.",
+	}, "\n"), config)
+}
+
+func largestPhoto(photos []tgbotapi.PhotoSize) tgbotapi.PhotoSize {
+	largest := photos[0]
+	for _, photo := range photos[1:] {
+		if photo.Width*photo.Height > largest.Width*largest.Height {
+			largest = photo
+		}
+	}
+	return largest
+}
+
+func recordCleaningCompletionReport(report CleaningCompletionReport) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+
+	if appState.CleaningCompletionReports == nil {
+		appState.CleaningCompletionReports = make(map[string]CleaningCompletionReport)
+	}
+	appState.CleaningCompletionReports[cleaningCompletionReportKey(report.WeekStart, report.UserID)] = report
+	saveAppStateLocked()
+}
+
+func cleaningCompletionReportKey(weekStart string, userID int64) string {
+	return fmt.Sprintf("%s:%d", weekStart, userID)
+}
+
+func notifyAdminsCleaningCompletionPhoto(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config, assignment CleaningAssignment, report CleaningCompletionReport) {
+	if len(config.Admins) == 0 {
+		addAdminLog("WARN", "Фото отчета уборки принято, но администраторы не настроены: неделя %s, пользователь %d", assignment.Week.WeekStart, msg.From.ID)
+		return
+	}
+
+	for _, adminID := range config.Admins {
+		photo := tgbotapi.NewPhoto(adminID, tgbotapi.FileID(report.PhotoFileID))
+		photo.Caption = strings.Join([]string{
+			"Отчет по уборке",
+			fmt.Sprintf("Неделя: %s.", cleaningWeekRange(assignment.WeekStartDate)),
+			fmt.Sprintf("Пользователь: %s.", formatUserByID(msg.From.ID)),
+			fmt.Sprintf("Пакет: %s.", cleaningPackageName(report.Package)),
+			fmt.Sprintf("Отправлено: %s.", report.SubmittedAt),
+		}, "\n")
+		if _, err := bot.Send(photo); err != nil {
+			log.Printf("Не удалось отправить фото отчета уборки админу %d: %v", adminID, err)
+			addAdminLog("WARN", "Не удалось отправить фото отчета уборки админу %d", adminID)
+		}
+	}
 }
 
 func startCleaningReminderScheduler(bot *tgbotapi.BotAPI) {
@@ -692,15 +932,39 @@ func sendCleaningReminder(bot *tgbotapi.BotAPI, job CleaningReminderJob, config 
 		return
 	}
 
-	if _, err := bot.Send(tgbotapi.NewMessage(job.UserID, cleaningReminderText(job))); err != nil {
+	job = withCleaningPackage(job)
+	if _, err := bot.Send(menuMessage(job.UserID, job.UserID, cleaningReminderText(job), config)); err != nil {
 		log.Printf("Не удалось отправить напоминание об уборке пользователю %d: %v", job.UserID, err)
 		addAdminLog("WARN", "Не удалось отправить напоминание %s за неделю %s пользователю %d", job.Reminder.Key, job.Week.WeekStart, job.UserID)
 		return
 	}
 
 	addAdminLog("INFO", "Напоминание отправлено: %s, неделя %s, получатель %s", job.Reminder.Key, job.Week.WeekStart, formatUserByID(job.UserID))
-	sendCleaningRegulationPDF(bot, job.UserID, job, config)
+	sendCleaningPackagePDF(bot, job.UserID, job, config)
 	markCleaningReminderSent(key)
+}
+
+func sendCleaningPackagePDF(bot *tgbotapi.BotAPI, chatID int64, job CleaningReminderJob, config Config) {
+	path, caption, ok := cleaningPackagePDFPath(job, config)
+	if !ok {
+		sendCleaningRegulationPDF(bot, chatID, job, config)
+		return
+	}
+
+	if _, err := os.Stat(path); err != nil {
+		log.Printf("Не удалось найти PDF пакета уборки %s: %v", path, err)
+		addAdminLog("WARN", "PDF пакета уборки не найден: %s", path)
+		return
+	}
+
+	document := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(path))
+	document.Caption = caption
+	if _, err := bot.Send(document); err != nil {
+		log.Printf("Не удалось отправить PDF пакета уборки пользователю %d: %v", chatID, err)
+		addAdminLog("WARN", "Не удалось отправить PDF пакета уборки пользователю %d", chatID)
+		return
+	}
+	addAdminLog("INFO", "PDF пакета уборки %s отправлен пользователю %d", job.Package, chatID)
 }
 
 func sendCleaningRegulationPDF(bot *tgbotapi.BotAPI, chatID int64, job CleaningReminderJob, config Config) {
@@ -725,6 +989,29 @@ func sendCleaningRegulationPDF(bot *tgbotapi.BotAPI, chatID int64, job CleaningR
 	addAdminLog("INFO", "PDF регламента уборки отправлен пользователю %d", chatID)
 }
 
+func cleaningPackagePDFPath(job CleaningReminderJob, config Config) (string, string, bool) {
+	if job.Reminder.Key != "week_start" {
+		return "", "", false
+	}
+
+	switch job.Package {
+	case "A":
+		path := strings.TrimSpace(config.Cleaning.PackageAPDFPath)
+		if path == "" {
+			return "", "", false
+		}
+		return path, "Пакет уборки A", true
+	case "B":
+		path := strings.TrimSpace(config.Cleaning.PackageBPDFPath)
+		if path == "" {
+			return "", "", false
+		}
+		return path, "Пакет уборки B", true
+	default:
+		return "", "", false
+	}
+}
+
 func cleaningRegulationPDFPath(job CleaningReminderJob, config Config) (string, bool) {
 	if job.Reminder.Key != "week_start" {
 		return "", false
@@ -735,6 +1022,124 @@ func cleaningRegulationPDFPath(job CleaningReminderJob, config Config) (string, 
 		return "", false
 	}
 	return path, true
+}
+
+func withCleaningPackage(job CleaningReminderJob) CleaningReminderJob {
+	if job.Reminder.Key != "week_start" {
+		return job
+	}
+
+	assignment := getOrCreateCleaningPackageAssignment(job.Week)
+	if packageKey, ok := cleaningPackageForUser(assignment, job.UserID); ok {
+		job.Package = packageKey
+	}
+	return job
+}
+
+func withPreviewCleaningPackage(job CleaningReminderJob) CleaningReminderJob {
+	if job.Reminder.Key != "week_start" {
+		return job
+	}
+
+	assignment, ok := existingCleaningPackageAssignment(job.Week)
+	if !ok {
+		assignment = newCleaningPackageAssignment(job.Week, false)
+	}
+	if packageKey, ok := cleaningPackageForUser(assignment, job.UserID); ok {
+		job.Package = packageKey
+	}
+	return job
+}
+
+func getOrCreateCleaningPackageAssignment(week CleaningWeek) CleaningPackageAssignment {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+
+	if appState.CleaningPackageAssignments == nil {
+		appState.CleaningPackageAssignments = make(map[string]CleaningPackageAssignment)
+	}
+
+	if assignment, ok := appState.CleaningPackageAssignments[week.WeekStart]; ok && cleaningPackageAssignmentMatchesWeek(assignment, week) {
+		return assignment
+	}
+
+	assignment := newCleaningPackageAssignment(week, randomCleaningPackageFlip())
+	appState.CleaningPackageAssignments[week.WeekStart] = assignment
+	saveAppStateLocked()
+	return assignment
+}
+
+func existingCleaningPackageAssignment(week CleaningWeek) (CleaningPackageAssignment, bool) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+
+	assignment, ok := appState.CleaningPackageAssignments[week.WeekStart]
+	if !ok || !cleaningPackageAssignmentMatchesWeek(assignment, week) {
+		return CleaningPackageAssignment{}, false
+	}
+	return assignment, true
+}
+
+func newCleaningPackageAssignment(week CleaningWeek, flip bool) CleaningPackageAssignment {
+	assignment := CleaningPackageAssignment{
+		WeekStart: week.WeekStart,
+	}
+	if len(week.Users) != 2 {
+		return assignment
+	}
+
+	firstPackage := "A"
+	secondPackage := "B"
+	if flip {
+		firstPackage, secondPackage = secondPackage, firstPackage
+	}
+
+	assignment.UserPackages = []CleaningUserPackage{
+		{UserID: week.Users[0], Package: firstPackage},
+		{UserID: week.Users[1], Package: secondPackage},
+	}
+	return assignment
+}
+
+func randomCleaningPackageFlip() bool {
+	value, err := rand.Int(rand.Reader, big.NewInt(2))
+	if err != nil {
+		return time.Now().UnixNano()%2 == 0
+	}
+	return value.Int64() == 1
+}
+
+func cleaningPackageAssignmentMatchesWeek(assignment CleaningPackageAssignment, week CleaningWeek) bool {
+	if assignment.WeekStart != week.WeekStart || len(week.Users) != 2 || len(assignment.UserPackages) != 2 {
+		return false
+	}
+
+	for _, userID := range week.Users {
+		if _, ok := cleaningPackageForUser(assignment, userID); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func cleaningPackageForUser(assignment CleaningPackageAssignment, userID int64) (string, bool) {
+	for _, userPackage := range assignment.UserPackages {
+		if userPackage.UserID == userID {
+			return userPackage.Package, true
+		}
+	}
+	return "", false
+}
+
+func cleaningPackageName(packageKey string) string {
+	switch packageKey {
+	case "A":
+		return "Пакет A"
+	case "B":
+		return "Пакет B"
+	default:
+		return packageKey
+	}
 }
 
 func cleaningReminderStateKey(job CleaningReminderJob) string {
@@ -786,12 +1191,19 @@ func cleaningReminderText(job CleaningReminderJob) string {
 			"Если еще не договорились о дне и времени, самое время это сделать.",
 		}, "\n")
 	case "week_start":
-		return strings.Join([]string{
+		lines := []string{
 			"Неделя уборки началась",
 			fmt.Sprintf("Ваша неделя уборки студии: %s.", weekRange),
 			fmt.Sprintf("Напарник: %s.", partner),
-			"Согласуйте время с напарником и уберите студию по регламенту в один из дней с понедельника по субботу.",
-		}, "\n")
+		}
+		if job.Package != "" {
+			lines = append(lines, fmt.Sprintf("Ваш пакет уборки: %s.", cleaningPackageName(job.Package)))
+		}
+		lines = append(lines,
+			"Согласуйте время с напарником и уберите студию по своему пакету в один из дней с понедельника по субботу.",
+			"После уборки отправьте в этот чат фото заполненного листка с галочками, датой и подписью.",
+		)
+		return strings.Join(lines, "\n")
 	default:
 		return strings.Join([]string{
 			"Напоминание об уборке",
@@ -838,7 +1250,7 @@ func formatUserForUserMessage(userID int64) string {
 
 func showCalendar(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
 	loc := cleaningLocation(config)
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, calendarText(msg.From.ID, isAdmin(msg.From.ID, config), config, time.Now().In(loc), loc)))
+	sendMenuMessage(bot, msg, calendarText(msg.From.ID, isAdmin(msg.From.ID, config), config, time.Now().In(loc), loc), config)
 }
 
 func calendarText(userID int64, admin bool, config Config, now time.Time, loc *time.Location) string {
@@ -894,12 +1306,12 @@ func showCleaningDebug(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Confi
 	args := strings.Fields(msg.CommandArguments())
 
 	if len(args) == 0 {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, cleaningDebugText(config, time.Now().In(loc), loc)))
+		sendMenuMessage(bot, msg, cleaningDebugText(config, time.Now().In(loc), loc), config)
 		return
 	}
 
 	if len(args) == 3 && args[0] == "preview" {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, cleaningReminderPreviewText(config, args[1], args[2], loc)))
+		sendMenuMessage(bot, msg, cleaningReminderPreviewText(config, args[1], args[2], loc), config)
 		return
 	}
 
@@ -918,10 +1330,10 @@ func showCleaningDebug(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Confi
 		return
 	}
 
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, cleaningDebugUsage()))
+	sendMenuMessage(bot, msg, cleaningDebugUsage(), config)
 }
 
-func showAdminLogs(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
+func showAdminLogs(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
 	limit := 20
 	args := strings.Fields(msg.CommandArguments())
 	if len(args) > 0 {
@@ -930,7 +1342,7 @@ func showAdminLogs(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 	}
 
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, adminLogsText(limit)))
+	sendMenuMessage(bot, msg, adminLogsText(limit), config)
 }
 
 func adminLogsText(limit int) string {
@@ -993,18 +1405,19 @@ func cleaningDebugUsage() string {
 func sendCleaningReminderTest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config, weekStart, reminderKey string, loc *time.Location) {
 	job, errText := cleaningReminderTestJob(config, weekStart, reminderKey, msg.From.ID, loc)
 	if errText != "" {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, errText))
+		sendMenuMessage(bot, msg, errText, config)
 		return
 	}
+	job = withPreviewCleaningPackage(job)
 
-	if _, err := bot.Send(tgbotapi.NewMessage(msg.Chat.ID, cleaningReminderText(job))); err != nil {
+	if _, err := bot.Send(menuMessage(msg.Chat.ID, msg.From.ID, cleaningReminderText(job), config)); err != nil {
 		log.Printf("Не удалось отправить тестовое напоминание об уборке пользователю %d: %v", msg.Chat.ID, err)
 		addAdminLog("WARN", "Не удалось отправить тестовое напоминание %s за неделю %s админу %d", reminderKey, weekStart, msg.From.ID)
 		return
 	}
 
 	addAdminLog("INFO", "Тестовое напоминание отправлено админу %d: %s, неделя %s", msg.From.ID, reminderKey, weekStart)
-	sendCleaningRegulationPDF(bot, msg.Chat.ID, job, config)
+	sendCleaningPackagePDF(bot, msg.Chat.ID, job, config)
 }
 
 func cleaningReminderTestJob(config Config, weekStart, reminderKey string, requesterID int64, loc *time.Location) (CleaningReminderJob, string) {
@@ -1050,12 +1463,12 @@ type CleaningWeekChange struct {
 func shiftCleaningScheduleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, weekStart string, loc *time.Location) {
 	nextConfig, shifts, err := shiftCleaningSchedule(getCurrentConfig(), weekStart, loc)
 	if err != nil {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, err.Error()))
+		sendMenuMessage(bot, msg, err.Error(), getCurrentConfig())
 		return
 	}
 
 	if err := saveConfig(nextConfig); err != nil {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err)))
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err), getCurrentConfig())
 		addAdminLog("WARN", "Не удалось сохранить config.json после shift %s", weekStart)
 		return
 	}
@@ -1063,7 +1476,7 @@ func shiftCleaningScheduleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, w
 	notifyCleaningScheduleShift(bot, shifts)
 
 	addAdminLog("INFO", "Расписание уборки сдвинуто с недели %s: недель изменено %d, админ %d", weekStart, len(shifts), msg.From.ID)
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf("Готово. Сдвинуто недель: %d. Участникам отправлены уведомления.", len(shifts))))
+	sendMenuMessage(bot, msg, fmt.Sprintf("Готово. Сдвинуто недель: %d. Участникам отправлены уведомления.", len(shifts)), nextConfig)
 }
 
 func shiftCleaningSchedule(config Config, weekStart string, loc *time.Location) (Config, []CleaningWeekShift, error) {
@@ -1127,7 +1540,7 @@ func notifyCleaningScheduleShift(bot *tgbotapi.BotAPI, shifts []CleaningWeekShif
 				fmt.Sprintf("Пара: %s + %s.", formatUserForUserMessage(shift.NewWeek.Users[0]), formatUserForUserMessage(shift.NewWeek.Users[1])),
 				"Проверьте актуальное расписание командой /calendar.",
 			}, "\n")
-			if _, err := bot.Send(tgbotapi.NewMessage(userID, text)); err != nil {
+			if _, err := bot.Send(menuMessage(userID, userID, text, getCurrentConfig())); err != nil {
 				log.Printf("Не удалось отправить уведомление о сдвиге расписания пользователю %d: %v", userID, err)
 				addAdminLog("WARN", "Не удалось отправить уведомление о сдвиге расписания пользователю %d", userID)
 			}
@@ -1138,23 +1551,23 @@ func notifyCleaningScheduleShift(bot *tgbotapi.BotAPI, shifts []CleaningWeekShif
 func swapCleaningUsersCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, weekStart, leftRaw, rightRaw string, loc *time.Location) {
 	leftID, err := strconv.ParseInt(leftRaw, 10, 64)
 	if err != nil {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, "Неверный USER_ID_A. Используйте числовой Telegram ID."))
+		sendMenuMessage(bot, msg, "Неверный USER_ID_A. Используйте числовой Telegram ID.", getCurrentConfig())
 		return
 	}
 	rightID, err := strconv.ParseInt(rightRaw, 10, 64)
 	if err != nil {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, "Неверный USER_ID_B. Используйте числовой Telegram ID."))
+		sendMenuMessage(bot, msg, "Неверный USER_ID_B. Используйте числовой Telegram ID.", getCurrentConfig())
 		return
 	}
 
 	nextConfig, changes, err := swapCleaningUsers(getCurrentConfig(), weekStart, leftID, rightID, loc)
 	if err != nil {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, err.Error()))
+		sendMenuMessage(bot, msg, err.Error(), getCurrentConfig())
 		return
 	}
 
 	if err := saveConfig(nextConfig); err != nil {
-		bot.Send(tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err)))
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err), getCurrentConfig())
 		addAdminLog("WARN", "Не удалось сохранить config.json после swap %d %d", leftID, rightID)
 		return
 	}
@@ -1162,7 +1575,7 @@ func swapCleaningUsersCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, weekS
 	notifyCleaningScheduleSwap(bot, changes)
 
 	addAdminLog("INFO", "Пользователи обменены через неделю %s: %d <-> %d, админ %d", weekStart, leftID, rightID, msg.From.ID)
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf("Готово. Изменено недель: %d. Участникам отправлены уведомления.", len(changes))))
+	sendMenuMessage(bot, msg, fmt.Sprintf("Готово. Изменено недель: %d. Участникам отправлены уведомления.", len(changes)), nextConfig)
 }
 
 func swapCleaningUsers(config Config, weekStart string, leftID, rightID int64, loc *time.Location) (Config, []CleaningWeekChange, error) {
@@ -1290,7 +1703,7 @@ func notifyCleaningScheduleSwap(bot *tgbotapi.BotAPI, changes []CleaningWeekChan
 				fmt.Sprintf("Новая пара: %s + %s.", formatUserForUserMessage(change.NewWeek.Users[0]), formatUserForUserMessage(change.NewWeek.Users[1])),
 				"Проверьте актуальное расписание командой /calendar.",
 			}, "\n")
-			if _, err := bot.Send(tgbotapi.NewMessage(userID, text)); err != nil {
+			if _, err := bot.Send(menuMessage(userID, userID, text, getCurrentConfig())); err != nil {
 				log.Printf("Не удалось отправить уведомление о замене в расписании пользователю %d: %v", userID, err)
 				addAdminLog("WARN", "Не удалось отправить уведомление о swap пользователю %d", userID)
 			}
@@ -1324,12 +1737,18 @@ func cleaningReminderPreviewText(config Config, weekStart, reminderKey string, l
 			UserID:        userID,
 			PartnerID:     partnerID,
 		}
+		job = withPreviewCleaningPackage(job)
 
 		sb.WriteString("\nДля ")
 		sb.WriteString(formatUserByID(userID))
 		sb.WriteString(":\n")
 		sb.WriteString(cleaningReminderText(job))
-		if path, ok := cleaningRegulationPDFPath(job, config); ok {
+		if path, caption, ok := cleaningPackagePDFPath(job, config); ok {
+			sb.WriteString("\n\n")
+			sb.WriteString(caption)
+			sb.WriteString(" будет отправлен отдельным файлом: ")
+			sb.WriteString(path)
+		} else if path, ok := cleaningRegulationPDFPath(job, config); ok {
 			sb.WriteString("\n\nPDF регламента будет отправлен отдельным файлом: ")
 			sb.WriteString(path)
 		}
@@ -1401,6 +1820,22 @@ func upcomingCleaningAssignments(config Config, now time.Time, loc *time.Locatio
 		upcoming = append(upcoming, assignment)
 	}
 	return upcoming
+}
+
+func activeCleaningAssignmentForUser(config Config, userID int64, now time.Time, loc *time.Location) (CleaningAssignment, bool) {
+	today := dateOnly(now, loc)
+	for _, assignment := range validCleaningAssignments(config, loc) {
+		if !cleaningWeekHasUser(assignment.Week, userID) {
+			continue
+		}
+
+		weekEnd := assignment.WeekStartDate.AddDate(0, 0, 5)
+		if today.Before(assignment.WeekStartDate) || today.After(weekEnd) {
+			continue
+		}
+		return assignment, true
+	}
+	return CleaningAssignment{}, false
 }
 
 func personalCleaningAssignments(assignments []CleaningAssignment, userID int64) []CleaningAssignment {
@@ -1569,13 +2004,14 @@ func boolStatus(value bool) string {
 }
 
 func showHelp(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, helpText(isAdmin(msg.From.ID, config))))
+	sendMenuMessage(bot, msg, helpText(isAdmin(msg.From.ID, config)), config)
 }
 
 func helpText(admin bool) string {
 	if admin {
 		return strings.Join([]string{
 			"Команды администратора:",
+			"Кнопки меню: Календарь, Помощь, Фотоотчет, Пользователи, Логи, Отладка уборки.",
 			"/help — показать список команд",
 			"/start — сохранить или обновить информацию о себе",
 			"/calendar — показать свое расписание уборок",
@@ -1584,16 +2020,19 @@ func helpText(admin bool) string {
 			"/debug_cleaning — отладка напоминаний об уборке",
 			"",
 			"Напоминания об уборке приходят автоматически по расписанию.",
+			"После уборки отправьте фото заполненного листка прямо в чат с ботом.",
 		}, "\n")
 	}
 
 	return strings.Join([]string{
 		"Команды:",
+		"Кнопки меню: Календарь, Помощь, Фотоотчет.",
 		"/help — показать список команд",
 		"/start — зарегистрироваться или обновить информацию о себе",
 		"/calendar — показать свое расписание уборок",
 		"",
 		"Напоминания об уборке приходят автоматически по расписанию.",
+		"После уборки отправьте фото заполненного листка прямо в чат с ботом.",
 	}, "\n")
 }
 
@@ -1620,7 +2059,7 @@ func showUsers(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
 		sb.WriteString(fmt.Sprintf("• %s\n", formatUserWithID(u)))
 	}
 
-	bot.Send(tgbotapi.NewMessage(msg.Chat.ID, sb.String()))
+	sendMenuMessage(bot, msg, sb.String(), config)
 }
 
 func formatAdmin(adminID int64) string {
