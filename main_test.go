@@ -247,7 +247,7 @@ func TestMainMenuKeyboardForUserAndAdmin(t *testing.T) {
 	}
 
 	adminKeyboard := mainMenuKeyboard(true)
-	if !keyboardHasButton(adminKeyboard, menuButtonUsers) || !keyboardHasButton(adminKeyboard, menuButtonLogs) || !keyboardHasButton(adminKeyboard, menuButtonCleaningDebug) {
+	if !keyboardHasButton(adminKeyboard, menuButtonUsers) || !keyboardHasButton(adminKeyboard, menuButtonLogs) || !keyboardHasButton(adminKeyboard, menuButtonCleaningDebug) || !keyboardHasButton(adminKeyboard, menuButtonAdmin) {
 		t.Fatal("admin keyboard should contain admin buttons")
 	}
 }
@@ -268,6 +268,320 @@ func TestMenuMessageAddsKeyboardForRegisteredUser(t *testing.T) {
 	}
 	if !keyboardHasButton(keyboard, menuButtonCalendar) {
 		t.Fatalf("keyboard should contain %q", menuButtonCalendar)
+	}
+}
+
+func TestResetUsersExceptKeepsRequester(t *testing.T) {
+	dir := t.TempDir()
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(oldWD); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	oldStore := store
+	store = Store{
+		Users: []User{
+			{ID: 101, Username: "alice"},
+			{ID: 202, Username: "bob"},
+			{ID: 303, Username: "charlie"},
+		},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	removed := resetUsersExcept(User{ID: 101, Username: "new_alice"})
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+	if len(store.Users) != 1 || store.Users[0].ID != 101 || store.Users[0].Username != "new_alice" {
+		t.Fatalf("users = %+v, want only requester", store.Users)
+	}
+}
+
+func TestResetAllUsersClearsStore(t *testing.T) {
+	dir := t.TempDir()
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(oldWD); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	oldStore := store
+	store = Store{
+		Users: []User{{ID: 101}, {ID: 202}},
+	}
+	t.Cleanup(func() {
+		store = oldStore
+	})
+
+	removed := resetAllUsers()
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+	if len(store.Users) != 0 {
+		t.Fatalf("users = %+v, want empty", store.Users)
+	}
+}
+
+func TestRemoveUserFromDataDeletesUserAndReplacesSchedule(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-25", Users: []int64{303, 101}},
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+			},
+		},
+	}
+	users := []User{
+		{ID: 101, Username: "leaver"},
+		{ID: 202, Username: "bob"},
+		{ID: 303, Username: "charlie"},
+		{ID: 404, Username: "diana"},
+	}
+	pickFirst := func(candidates []int64) (int64, error) {
+		return candidates[0], nil
+	}
+
+	nextConfig, nextUsers, result, err := removeUserFromData(config, users, 101, pickFirst, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !result.UserRemoved || result.RemovedUser.Username != "leaver" {
+		t.Fatalf("result = %+v, want removed leaver", result)
+	}
+	if len(nextUsers) != 3 || containsUserID(userIDsFromUsers(nextUsers), 101) {
+		t.Fatalf("nextUsers = %+v, want without 101", nextUsers)
+	}
+	if len(result.Changes) != 2 {
+		t.Fatalf("changes length = %d, want 2", len(result.Changes))
+	}
+	if nextConfig.Cleaning.Schedule[0].WeekStart != "2026-05-18" {
+		t.Fatalf("first week = %+v, want sorted 2026-05-18", nextConfig.Cleaning.Schedule[0])
+	}
+	for _, week := range nextConfig.Cleaning.Schedule {
+		if containsUserID(week.Users, 101) {
+			t.Fatalf("week still contains removed user: %+v", week)
+		}
+		if week.Users[0] == week.Users[1] {
+			t.Fatalf("week has duplicate users: %+v", week)
+		}
+	}
+	if config.Cleaning.Schedule[0].Users[1] != 101 {
+		t.Fatal("original config should not be mutated")
+	}
+}
+
+func TestRemoveUserFromDataRejectsWhenNoReplacementAvailable(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{{WeekStart: "2026-05-18", Users: []int64{101, 202}}},
+		},
+	}
+	users := []User{{ID: 101}, {ID: 202}}
+
+	_, _, _, err := removeUserFromData(config, users, 101, nil, loc)
+	if err == nil {
+		t.Fatal("expected no replacement error")
+	}
+	if !strings.Contains(err.Error(), "Не хватает зарегистрированных пользователей") {
+		t.Fatalf("err = %v, want no replacement error", err)
+	}
+}
+
+func TestRemoveUserFromDataDeletesUserWithoutScheduleChanges(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{{WeekStart: "2026-05-18", Users: []int64{202, 303}}},
+		},
+	}
+	users := []User{{ID: 101}, {ID: 202}, {ID: 303}}
+
+	nextConfig, nextUsers, result, err := removeUserFromData(config, users, 101, nil, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Changes) != 0 {
+		t.Fatalf("changes = %+v, want none", result.Changes)
+	}
+	if len(nextUsers) != 2 || containsUserID(userIDsFromUsers(nextUsers), 101) {
+		t.Fatalf("nextUsers = %+v, want without 101", nextUsers)
+	}
+	if nextConfig.Cleaning.Schedule[0].Users[0] != 202 || nextConfig.Cleaning.Schedule[0].Users[1] != 303 {
+		t.Fatalf("schedule = %+v, want unchanged", nextConfig.Cleaning.Schedule)
+	}
+}
+
+func userIDsFromUsers(users []User) []int64 {
+	userIDs := make([]int64, 0, len(users))
+	for _, user := range users {
+		userIDs = append(userIDs, user.ID)
+	}
+	return userIDs
+}
+
+func TestResetCleaningScheduleClearsSchedule(t *testing.T) {
+	config := Config{
+		Cleaning: CleaningConfig{
+			Schedule: []CleaningWeek{
+				{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+				{WeekStart: "2026-05-25", Users: []int64{303, 404}},
+			},
+		},
+	}
+
+	nextConfig, removed := resetCleaningSchedule(config)
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+	if len(nextConfig.Cleaning.Schedule) != 0 {
+		t.Fatalf("schedule = %+v, want empty", nextConfig.Cleaning.Schedule)
+	}
+	if len(config.Cleaning.Schedule) != 2 {
+		t.Fatal("original config should not be mutated")
+	}
+}
+
+func TestCleaningScheduleXLSXRoundTrip(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	schedule := []CleaningWeek{
+		{WeekStart: "2026-05-25", Users: []int64{303, 404}},
+		{WeekStart: "2026-05-18", Users: []int64{101, 202}},
+	}
+
+	data, err := cleaningScheduleXLSX(schedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	weeks, err := cleaningScheduleFromXLSX(data, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(weeks) != 2 {
+		t.Fatalf("weeks length = %d, want 2", len(weeks))
+	}
+	if weeks[0].WeekStart != "2026-05-18" || weeks[0].Users[0] != 101 || weeks[0].Users[1] != 202 {
+		t.Fatalf("first week = %+v, want sorted 2026-05-18", weeks[0])
+	}
+}
+
+func TestCleaningScheduleTemplateBytesCanBeImported(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+	data, err := buildCleaningScheduleXLSX([]CleaningScheduleExcelRow{
+		{WeekStart: "2026-05-18", UserIDA: 123456789, UserIDB: 987654321},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	weeks, err := cleaningScheduleFromXLSX(data, loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(weeks) == 0 {
+		t.Fatal("template should contain one example week")
+	}
+}
+
+func TestCleaningScheduleFromMatrixValidatesRows(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+
+	matrix := [][]string{
+		{"week_start", "user_id_a", "user_id_b"},
+		{"2026-05-19", "101", "202"},
+	}
+	if _, err := cleaningScheduleFromMatrix(matrix, loc); err == nil {
+		t.Fatal("expected non-monday error")
+	}
+
+	matrix = [][]string{
+		{"week_start", "user_id_a", "user_id_b"},
+		{"2026-05-18", "101", "101"},
+	}
+	if _, err := cleaningScheduleFromMatrix(matrix, loc); err == nil {
+		t.Fatal("expected duplicate user error")
+	}
+
+	matrix = [][]string{
+		{"week_start", "user_id_a", "user_id_b"},
+		{"2026-05-18", "101", "202"},
+		{"2026-05-18", "303", "404"},
+	}
+	if _, err := cleaningScheduleFromMatrix(matrix, loc); err == nil {
+		t.Fatal("expected duplicate week error")
+	}
+}
+
+func TestParseCleaningScheduleWeekStartSupportsExcelSerial(t *testing.T) {
+	loc := mustLocation(t, "Europe/Moscow")
+
+	date, err := parseCleaningScheduleWeekStart("46160", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if date.Format("2006-01-02") != "2026-05-18" {
+		t.Fatalf("date = %s, want 2026-05-18", date.Format("2006-01-02"))
+	}
+}
+
+func TestParseCleaningScheduleUserIDSupportsExcelFormats(t *testing.T) {
+	id, err := parseCleaningScheduleUserID("1.125660868E+09")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != 1125660868 {
+		t.Fatalf("id = %d, want 1125660868", id)
+	}
+
+	if _, err := parseCleaningScheduleUserID("123.5"); err == nil {
+		t.Fatal("expected fractional id error")
+	}
+}
+
+func TestAdminArgsFromCaption(t *testing.T) {
+	args, ok := adminArgsFromCaption("/admin import_schedule confirm")
+	if !ok {
+		t.Fatal("expected admin caption")
+	}
+	if len(args) != 2 || args[0] != "import_schedule" || args[1] != "confirm" {
+		t.Fatalf("args = %v, want import_schedule confirm", args)
+	}
+}
+
+func TestScheduleImportDocumentUsesReplyDocument(t *testing.T) {
+	document := &tgbotapi.Document{FileID: "file-id", FileName: "schedule.xlsx"}
+	msg := &tgbotapi.Message{
+		ReplyToMessage: &tgbotapi.Message{
+			Document: document,
+		},
+	}
+
+	got, ok := scheduleImportDocument(msg)
+	if !ok {
+		t.Fatal("expected reply document")
+	}
+	if got != document {
+		t.Fatalf("document = %+v, want reply document", got)
 	}
 }
 

@@ -1,12 +1,17 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,6 +27,7 @@ const dataFile = "users.json"
 const stateFileName = "tidy_state.json"
 const configFileName = "config.json"
 const envFileName = ".env"
+const cleaningScheduleTemplateFileName = "cleaning_schedule_template.xlsx"
 const botTokenEnv = "BOT_TOKEN"
 const registrationPinEnv = "REGISTRATION_PIN"
 const maxAdminLogEntries = 100
@@ -31,6 +37,7 @@ const menuButtonPhotoReport = "Фотоотчет"
 const menuButtonUsers = "Пользователи"
 const menuButtonLogs = "Логи"
 const menuButtonCleaningDebug = "Отладка уборки"
+const menuButtonAdmin = "Админ"
 
 type FeatureConfig struct {
 	PinRegistrationEnabled   bool `json:"pin_registration_enabled"`
@@ -202,6 +209,12 @@ func main() {
 				continue
 			}
 			showAdminLogs(bot, update.Message, config)
+		case "admin":
+			if !isAdmin(update.Message.From.ID, config) {
+				rejectNonAdmin(bot, update.Message)
+				continue
+			}
+			showAdminTools(bot, update.Message, config)
 		case "list":
 			if !isAdmin(update.Message.From.ID, config) {
 				rejectNonAdmin(bot, update.Message)
@@ -609,6 +622,7 @@ func mainMenuKeyboard(admin bool) tgbotapi.ReplyKeyboardMarkup {
 			},
 			[]tgbotapi.KeyboardButton{
 				{Text: menuButtonCleaningDebug},
+				{Text: menuButtonAdmin},
 			},
 		)
 	}
@@ -708,6 +722,9 @@ func handleNonCommandMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config
 	}
 
 	rememberUser(msg)
+	if handleAdminDocument(bot, msg, config) {
+		return
+	}
 	if handleMenuButton(bot, msg, config) {
 		return
 	}
@@ -743,10 +760,51 @@ func handleMenuButton(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config
 			return true
 		}
 		showCleaningDebug(bot, msg, config)
+	case menuButtonAdmin:
+		if !isAdmin(msg.From.ID, config) {
+			rejectNonAdmin(bot, msg)
+			return true
+		}
+		sendMenuMessage(bot, msg, adminToolsUsage(), config)
 	default:
 		return false
 	}
 	return true
+}
+
+func handleAdminDocument(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) bool {
+	if msg.Document == nil || !isAdmin(msg.From.ID, config) {
+		return false
+	}
+
+	args, ok := adminArgsFromCaption(msg.Caption)
+	if !ok || len(args) == 0 || args[0] != "import_schedule" {
+		return false
+	}
+
+	if !hasConfirm(args) {
+		sendMenuMessage(bot, msg, adminConfirmText("/admin import_schedule confirm"), config)
+		return true
+	}
+
+	importCleaningScheduleCommand(bot, msg, config)
+	return true
+}
+
+func adminArgsFromCaption(caption string) ([]string, bool) {
+	fields := strings.Fields(caption)
+	if len(fields) == 0 {
+		return nil, false
+	}
+
+	command := strings.TrimPrefix(fields[0], "/")
+	if at := strings.Index(command, "@"); at >= 0 {
+		command = command[:at]
+	}
+	if command != "admin" {
+		return nil, false
+	}
+	return fields[1:], true
 }
 
 func photoReportInstructionText() string {
@@ -1343,6 +1401,930 @@ func showAdminLogs(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
 	}
 
 	sendMenuMessage(bot, msg, adminLogsText(limit), config)
+}
+
+func showAdminTools(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	args := strings.Fields(msg.CommandArguments())
+	if len(args) == 0 {
+		sendMenuMessage(bot, msg, adminToolsUsage(), config)
+		return
+	}
+
+	switch args[0] {
+	case "reset_users_except_me":
+		if !hasConfirm(args) {
+			sendMenuMessage(bot, msg, adminConfirmText("/admin reset_users_except_me confirm"), config)
+			return
+		}
+		resetUsersExceptMeCommand(bot, msg, config)
+	case "reset_users":
+		if !hasConfirm(args) {
+			sendMenuMessage(bot, msg, adminConfirmText("/admin reset_users confirm"), config)
+			return
+		}
+		resetAllUsersCommand(bot, msg, config)
+	case "reset_schedule":
+		if !hasConfirm(args) {
+			sendMenuMessage(bot, msg, adminConfirmText("/admin reset_schedule confirm"), config)
+			return
+		}
+		resetCleaningScheduleCommand(bot, msg, config)
+	case "remove_user":
+		removeUserCommand(bot, msg, args, config)
+	case "export_schedule":
+		exportCleaningScheduleCommand(bot, msg, config)
+	case "import_schedule":
+		if !hasConfirm(args) {
+			sendMenuMessage(bot, msg, adminConfirmText("/admin import_schedule confirm"), config)
+			return
+		}
+		importCleaningScheduleCommand(bot, msg, config)
+	default:
+		sendMenuMessage(bot, msg, adminToolsUsage(), config)
+	}
+}
+
+func adminToolsUsage() string {
+	return strings.Join([]string{
+		"Админские команды:",
+		"/admin reset_users_except_me confirm — сбросить всех пользователей, кроме себя",
+		"/admin reset_users confirm — сбросить всех пользователей",
+		"/admin remove_user USER_ID confirm — удалить пользователя и заменить его в расписании",
+		"/admin reset_schedule confirm — сбросить все недели уборки",
+		"/admin export_schedule — выгрузить расписание в Excel",
+		"/admin import_schedule confirm — импортировать расписание из Excel",
+		"",
+		"Для импорта отправьте .xlsx файлом с подписью /admin import_schedule confirm или ответьте этой командой на Excel-файл.",
+	}, "\n")
+}
+
+func adminConfirmText(command string) string {
+	return strings.Join([]string{
+		"Это действие изменит локальные данные бота.",
+		"Для подтверждения отправьте:",
+		command,
+	}, "\n")
+}
+
+func hasConfirm(args []string) bool {
+	for _, arg := range args[1:] {
+		if arg == "confirm" {
+			return true
+		}
+	}
+	return false
+}
+
+func resetUsersExceptMeCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	removed := resetUsersExcept(userFromMessage(msg))
+	addAdminLog("WARN", "Админ %d сбросил пользователей, кроме себя: удалено %d", msg.From.ID, removed)
+	sendMenuMessage(bot, msg, fmt.Sprintf("Готово. Пользователи сброшены, кроме вас. Удалено: %d.", removed), config)
+}
+
+func resetAllUsersCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	removed := resetAllUsers()
+	addAdminLog("WARN", "Админ %d сбросил всех пользователей: удалено %d", msg.From.ID, removed)
+	sendMenuMessage(bot, msg, fmt.Sprintf("Готово. Все пользователи сброшены. Удалено: %d.", removed), config)
+}
+
+func resetUsersExcept(user User) int {
+	mu.Lock()
+	defer mu.Unlock()
+
+	removed := len(store.Users)
+	for _, current := range store.Users {
+		if current.ID == user.ID {
+			removed--
+			break
+		}
+	}
+	store.Users = []User{user}
+	saveStore()
+	return removed
+}
+
+func resetAllUsers() int {
+	mu.Lock()
+	defer mu.Unlock()
+
+	removed := len(store.Users)
+	store.Users = nil
+	saveStore()
+	return removed
+}
+
+type CleaningUserRemovalResult struct {
+	RemovedUser User
+	UserRemoved bool
+	Changes     []CleaningWeekChange
+}
+
+type userIDPicker func([]int64) (int64, error)
+
+func removeUserCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, args []string, config Config) {
+	if len(args) < 2 {
+		sendMenuMessage(bot, msg, "Используйте: /admin remove_user USER_ID confirm", config)
+		return
+	}
+
+	userID, err := strconv.ParseInt(args[1], 10, 64)
+	if err != nil {
+		sendMenuMessage(bot, msg, "Неверный USER_ID. Используйте числовой Telegram ID.", config)
+		return
+	}
+
+	if !hasConfirm(args) {
+		sendMenuMessage(bot, msg, adminConfirmText(fmt.Sprintf("/admin remove_user %d confirm", userID)), config)
+		return
+	}
+
+	users := usersSnapshot()
+	nextConfig, nextUsers, result, err := removeUserFromData(config, users, userID, randomUserID, cleaningLocation(config))
+	if err != nil {
+		sendMenuMessage(bot, msg, err.Error(), config)
+		return
+	}
+
+	if err := saveConfig(nextConfig); err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err), config)
+		addAdminLog("WARN", "Не удалось сохранить config.json после remove_user %d", userID)
+		return
+	}
+
+	replaceUsers(nextUsers)
+	setCurrentConfig(nextConfig)
+	notifyCleaningUserRemoval(bot, result.Changes)
+
+	removedText := formatUserWithID(result.RemovedUser)
+	if !result.UserRemoved {
+		removedText = fmt.Sprintf("ID %d", userID)
+	}
+	addAdminLog("WARN", "Админ %d удалил пользователя %s: замен в расписании %d", msg.From.ID, removedText, len(result.Changes))
+	sendMenuMessage(bot, msg, fmt.Sprintf("Готово. Пользователь удален: %s. Замен в расписании: %d.", removedText, len(result.Changes)), nextConfig)
+}
+
+func usersSnapshot() []User {
+	mu.Lock()
+	defer mu.Unlock()
+
+	users := make([]User, len(store.Users))
+	copy(users, store.Users)
+	return users
+}
+
+func replaceUsers(users []User) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	store.Users = append([]User(nil), users...)
+	saveStore()
+}
+
+func removeUserFromData(config Config, users []User, userID int64, pick userIDPicker, loc *time.Location) (Config, []User, CleaningUserRemovalResult, error) {
+	if pick == nil {
+		pick = randomUserID
+	}
+
+	result := CleaningUserRemovalResult{
+		RemovedUser: User{ID: userID},
+	}
+
+	nextUsers := make([]User, 0, len(users))
+	candidateIDs := make([]int64, 0, len(users))
+	seenCandidate := make(map[int64]bool)
+	for _, user := range users {
+		if user.ID == userID {
+			result.RemovedUser = user
+			result.UserRemoved = true
+			continue
+		}
+		nextUsers = append(nextUsers, user)
+		if !seenCandidate[user.ID] {
+			candidateIDs = append(candidateIDs, user.ID)
+			seenCandidate[user.ID] = true
+		}
+	}
+	sort.Slice(candidateIDs, func(i, j int) bool {
+		return candidateIDs[i] < candidateIDs[j]
+	})
+
+	nextConfig := cloneConfig(config)
+	foundInSchedule := false
+	for i := range nextConfig.Cleaning.Schedule {
+		week := &nextConfig.Cleaning.Schedule[i]
+		if !cleaningWeekHasUser(*week, userID) {
+			continue
+		}
+
+		foundInSchedule = true
+		if len(week.Users) != 2 {
+			return config, users, result, fmt.Errorf("Неделя уборки %s должна содержать двух пользователей.", week.WeekStart)
+		}
+
+		weekDate, err := time.ParseInLocation("2006-01-02", week.WeekStart, loc)
+		if err != nil {
+			return config, users, result, fmt.Errorf("Неверная дата недели %q в расписании.", week.WeekStart)
+		}
+
+		candidates := replacementCandidates(candidateIDs, week.Users)
+		if len(candidates) == 0 {
+			return config, users, result, fmt.Errorf("Не хватает зарегистрированных пользователей для замены %d на неделе %s.", userID, week.WeekStart)
+		}
+
+		replacementID, err := pick(candidates)
+		if err != nil {
+			return config, users, result, err
+		}
+		if !containsUserID(candidates, replacementID) {
+			return config, users, result, fmt.Errorf("Выбранный заменяющий пользователь %d недоступен для недели %s.", replacementID, week.WeekStart)
+		}
+
+		oldWeek := cloneCleaningWeek(*week)
+		replaceCleaningUser(week, userID, replacementID)
+		result.Changes = append(result.Changes, CleaningWeekChange{
+			OldWeek: oldWeek,
+			NewWeek: cloneCleaningWeek(*week),
+			Date:    weekDate,
+		})
+	}
+
+	if !result.UserRemoved && !foundInSchedule {
+		return config, users, result, fmt.Errorf("Пользователь %d не найден ни в users.json, ни в расписании уборки.", userID)
+	}
+
+	sortCleaningSchedule(nextConfig.Cleaning.Schedule, loc)
+	return nextConfig, nextUsers, result, nil
+}
+
+func replacementCandidates(candidateIDs []int64, weekUsers []int64) []int64 {
+	result := make([]int64, 0, len(candidateIDs))
+	for _, candidateID := range candidateIDs {
+		if containsUserID(weekUsers, candidateID) {
+			continue
+		}
+		result = append(result, candidateID)
+	}
+	return result
+}
+
+func containsUserID(userIDs []int64, targetID int64) bool {
+	for _, userID := range userIDs {
+		if userID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+func randomUserID(candidates []int64) (int64, error) {
+	if len(candidates) == 0 {
+		return 0, fmt.Errorf("нет доступных пользователей для случайного выбора")
+	}
+
+	value, err := rand.Int(rand.Reader, big.NewInt(int64(len(candidates))))
+	if err != nil {
+		return candidates[int(time.Now().UnixNano()%int64(len(candidates)))], nil
+	}
+	return candidates[value.Int64()], nil
+}
+
+func notifyCleaningUserRemoval(bot *tgbotapi.BotAPI, changes []CleaningWeekChange) {
+	for _, change := range changes {
+		if len(change.NewWeek.Users) != 2 {
+			continue
+		}
+		for _, userID := range change.NewWeek.Users {
+			text := strings.Join([]string{
+				"Расписание уборки изменилось",
+				fmt.Sprintf("Неделя: %s.", cleaningWeekRange(change.Date)),
+				fmt.Sprintf("Новая пара: %s + %s.", formatUserForUserMessage(change.NewWeek.Users[0]), formatUserForUserMessage(change.NewWeek.Users[1])),
+				"Проверьте актуальное расписание командой /calendar.",
+			}, "\n")
+			if _, err := bot.Send(menuMessage(userID, userID, text, getCurrentConfig())); err != nil {
+				log.Printf("Не удалось отправить уведомление о замене удаленного пользователя %d: %v", userID, err)
+				addAdminLog("WARN", "Не удалось отправить уведомление о remove_user пользователю %d", userID)
+			}
+		}
+	}
+}
+
+func resetCleaningScheduleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	nextConfig, removed := resetCleaningSchedule(config)
+	if err := saveConfig(nextConfig); err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err), config)
+		addAdminLog("WARN", "Не удалось сохранить config.json после reset_schedule")
+		return
+	}
+
+	setCurrentConfig(nextConfig)
+	clearCleaningRuntimeState()
+	addAdminLog("WARN", "Админ %d сбросил все недели уборки: удалено %d", msg.From.ID, removed)
+	sendMenuMessage(bot, msg, fmt.Sprintf("Готово. Все недели уборки сброшены. Удалено: %d.", removed), nextConfig)
+}
+
+func resetCleaningSchedule(config Config) (Config, int) {
+	nextConfig := cloneConfig(config)
+	removed := len(nextConfig.Cleaning.Schedule)
+	nextConfig.Cleaning.Schedule = nil
+	return nextConfig, removed
+}
+
+func clearCleaningRuntimeState() {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+
+	appState.SentCleaningReminders = make(map[string]bool)
+	appState.CleaningPackageAssignments = make(map[string]CleaningPackageAssignment)
+	appState.CleaningCompletionReports = make(map[string]CleaningCompletionReport)
+	saveAppStateLocked()
+}
+
+func exportCleaningScheduleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	data, err := cleaningScheduleXLSX(config.Cleaning.Schedule)
+	if err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось подготовить Excel: %v", err), config)
+		addAdminLog("WARN", "Не удалось подготовить экспорт расписания уборки: %v", err)
+		return
+	}
+
+	document := tgbotapi.NewDocument(msg.Chat.ID, tgbotapi.FileBytes{
+		Name:  "cleaning_schedule.xlsx",
+		Bytes: data,
+	})
+	document.Caption = "Расписание уборки. Отредактируйте файл и импортируйте обратно командой /admin import_schedule confirm."
+	if _, err := bot.Send(document); err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось отправить Excel: %v", err), config)
+		addAdminLog("WARN", "Не удалось отправить экспорт расписания уборки админу %d", msg.From.ID)
+		return
+	}
+
+	addAdminLog("INFO", "Админ %d экспортировал расписание уборки: недель %d", msg.From.ID, len(config.Cleaning.Schedule))
+}
+
+func importCleaningScheduleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
+	document, ok := scheduleImportDocument(msg)
+	if !ok {
+		sendMenuMessage(bot, msg, strings.Join([]string{
+			"Прикрепите Excel-файл расписания.",
+			"Вариант 1: отправьте .xlsx файлом с подписью /admin import_schedule confirm.",
+			"Вариант 2: ответьте командой /admin import_schedule confirm на сообщение с Excel-файлом.",
+		}, "\n"), config)
+		return
+	}
+
+	if !isExcelDocument(document) {
+		sendMenuMessage(bot, msg, "Нужен файл .xlsx с расписанием уборки.", config)
+		return
+	}
+
+	data, err := downloadTelegramDocument(bot, document.FileID)
+	if err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось скачать Excel: %v", err), config)
+		addAdminLog("WARN", "Не удалось скачать Excel расписания уборки: %v", err)
+		return
+	}
+
+	weeks, err := cleaningScheduleFromXLSX(data, cleaningLocation(config))
+	if err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось импортировать расписание: %v", err), config)
+		return
+	}
+
+	nextConfig := cloneConfig(config)
+	nextConfig.Cleaning.Schedule = weeks
+	if err := saveConfig(nextConfig); err != nil {
+		sendMenuMessage(bot, msg, fmt.Sprintf("Не удалось сохранить %s: %v", configFileName, err), config)
+		addAdminLog("WARN", "Не удалось сохранить config.json после import_schedule")
+		return
+	}
+
+	setCurrentConfig(nextConfig)
+	clearCleaningRuntimeState()
+	addAdminLog("INFO", "Админ %d импортировал расписание уборки из Excel: недель %d", msg.From.ID, len(weeks))
+	sendMenuMessage(bot, msg, fmt.Sprintf("Готово. Расписание импортировано из Excel. Недель: %d.", len(weeks)), nextConfig)
+}
+
+func scheduleImportDocument(msg *tgbotapi.Message) (*tgbotapi.Document, bool) {
+	if msg.Document != nil {
+		return msg.Document, true
+	}
+	if msg.ReplyToMessage != nil && msg.ReplyToMessage.Document != nil {
+		return msg.ReplyToMessage.Document, true
+	}
+	return nil, false
+}
+
+func isExcelDocument(document *tgbotapi.Document) bool {
+	filename := strings.ToLower(document.FileName)
+	if strings.HasSuffix(filename, ".xlsx") {
+		return true
+	}
+	return document.MimeType == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+}
+
+func downloadTelegramDocument(bot *tgbotapi.BotAPI, fileID string) ([]byte, error) {
+	file, err := bot.GetFile(tgbotapi.FileConfig{FileID: fileID})
+	if err != nil {
+		return nil, err
+	}
+
+	response, err := http.Get(file.Link(bot.Token))
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("Telegram вернул статус %s", response.Status)
+	}
+	return io.ReadAll(response.Body)
+}
+
+type CleaningScheduleExcelRow struct {
+	WeekStart string
+	UserIDA   int64
+	UserIDB   int64
+}
+
+func cleaningScheduleXLSX(schedule []CleaningWeek) ([]byte, error) {
+	rows := make([]CleaningScheduleExcelRow, 0, len(schedule))
+	for _, week := range schedule {
+		if len(week.Users) != 2 {
+			continue
+		}
+		rows = append(rows, CleaningScheduleExcelRow{
+			WeekStart: week.WeekStart,
+			UserIDA:   week.Users[0],
+			UserIDB:   week.Users[1],
+		})
+	}
+	return buildCleaningScheduleXLSX(rows)
+}
+
+func buildCleaningScheduleXLSX(rows []CleaningScheduleExcelRow) ([]byte, error) {
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+
+	files := map[string]string{
+		"[Content_Types].xml":        xlsxContentTypesXML(),
+		"_rels/.rels":                xlsxRootRelsXML(),
+		"xl/workbook.xml":            xlsxWorkbookXML(),
+		"xl/_rels/workbook.xml.rels": xlsxWorkbookRelsXML(),
+		"xl/styles.xml":              xlsxStylesXML(),
+		"xl/worksheets/sheet1.xml":   xlsxScheduleSheetXML(rows),
+	}
+
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fileWriter, err := writer.Create(name)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := fileWriter.Write([]byte(files[name])); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
+}
+
+func xlsxContentTypesXML() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>`
+}
+
+func xlsxRootRelsXML() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`
+}
+
+func xlsxWorkbookXML() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="schedule" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>`
+}
+
+func xlsxWorkbookRelsXML() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`
+}
+
+func xlsxStylesXML() string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>`
+}
+
+func xlsxScheduleSheetXML(rows []CleaningScheduleExcelRow) string {
+	var sb strings.Builder
+	sb.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
+	sb.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`)
+	sb.WriteString(`<cols><col min="1" max="1" width="16" customWidth="1"/><col min="2" max="3" width="18" customWidth="1"/></cols>`)
+	sb.WriteString(`<sheetData>`)
+	sb.WriteString(`<row r="1">`)
+	sb.WriteString(xlsxInlineCell("A1", "week_start", 1))
+	sb.WriteString(xlsxInlineCell("B1", "user_id_a", 1))
+	sb.WriteString(xlsxInlineCell("C1", "user_id_b", 1))
+	sb.WriteString(`</row>`)
+
+	for i, row := range rows {
+		excelRow := i + 2
+		sb.WriteString(fmt.Sprintf(`<row r="%d">`, excelRow))
+		sb.WriteString(xlsxInlineCell(fmt.Sprintf("A%d", excelRow), row.WeekStart, 0))
+		sb.WriteString(xlsxNumberCell(fmt.Sprintf("B%d", excelRow), row.UserIDA))
+		sb.WriteString(xlsxNumberCell(fmt.Sprintf("C%d", excelRow), row.UserIDB))
+		sb.WriteString(`</row>`)
+	}
+
+	sb.WriteString(`</sheetData>`)
+	sb.WriteString(`<autoFilter ref="A1:C1"/>`)
+	sb.WriteString(`</worksheet>`)
+	return sb.String()
+}
+
+func xlsxInlineCell(ref, value string, style int) string {
+	styleAttr := ""
+	if style > 0 {
+		styleAttr = fmt.Sprintf(` s="%d"`, style)
+	}
+	return fmt.Sprintf(`<c r="%s" t="inlineStr"%s><is><t>%s</t></is></c>`, ref, styleAttr, xmlEscape(value))
+}
+
+func xlsxNumberCell(ref string, value int64) string {
+	return fmt.Sprintf(`<c r="%s"><v>%d</v></c>`, ref, value)
+}
+
+func xmlEscape(value string) string {
+	var buffer bytes.Buffer
+	if err := xml.EscapeText(&buffer, []byte(value)); err != nil {
+		return value
+	}
+	return buffer.String()
+}
+
+func cleaningScheduleFromXLSX(data []byte, loc *time.Location) ([]CleaningWeek, error) {
+	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, fmt.Errorf("файл не похож на .xlsx")
+	}
+
+	sharedStrings, err := readXLSXSharedStrings(reader)
+	if err != nil {
+		return nil, err
+	}
+
+	worksheetData, err := readFirstXLSXWorksheet(reader)
+	if err != nil {
+		return nil, err
+	}
+
+	matrix, err := parseXLSXWorksheet(worksheetData, sharedStrings)
+	if err != nil {
+		return nil, err
+	}
+	return cleaningScheduleFromMatrix(matrix, loc)
+}
+
+func readXLSXSharedStrings(reader *zip.Reader) ([]string, error) {
+	data, ok, err := readXLSXFile(reader, "xl/sharedStrings.xml")
+	if err != nil || !ok {
+		return nil, err
+	}
+
+	var parsed xlsxSharedStrings
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		return nil, fmt.Errorf("не удалось прочитать sharedStrings.xml: %w", err)
+	}
+
+	result := make([]string, 0, len(parsed.Items))
+	for _, item := range parsed.Items {
+		result = append(result, item.Text())
+	}
+	return result, nil
+}
+
+func readFirstXLSXWorksheet(reader *zip.Reader) ([]byte, error) {
+	for _, file := range reader.File {
+		if strings.HasPrefix(file.Name, "xl/worksheets/sheet") && strings.HasSuffix(file.Name, ".xml") {
+			data, ok, err := readXLSXFile(reader, file.Name)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return data, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("в Excel не найден лист с расписанием")
+}
+
+func readXLSXFile(reader *zip.Reader, name string) ([]byte, bool, error) {
+	for _, file := range reader.File {
+		if file.Name != name {
+			continue
+		}
+
+		rc, err := file.Open()
+		if err != nil {
+			return nil, false, err
+		}
+		defer rc.Close()
+
+		data, err := io.ReadAll(rc)
+		return data, true, err
+	}
+	return nil, false, nil
+}
+
+type xlsxSharedStrings struct {
+	Items []xlsxSharedStringItem `xml:"si"`
+}
+
+type xlsxSharedStringItem struct {
+	PlainText string            `xml:"t"`
+	Runs      []xlsxRichTextRun `xml:"r"`
+}
+
+type xlsxRichTextRun struct {
+	Text string `xml:"t"`
+}
+
+func (item xlsxSharedStringItem) Text() string {
+	if item.PlainText != "" {
+		return item.PlainText
+	}
+
+	var sb strings.Builder
+	for _, run := range item.Runs {
+		sb.WriteString(run.Text)
+	}
+	return sb.String()
+}
+
+type xlsxWorksheet struct {
+	Rows []xlsxRow `xml:"sheetData>row"`
+}
+
+type xlsxRow struct {
+	Cells []xlsxCell `xml:"c"`
+}
+
+type xlsxCell struct {
+	Ref          string           `xml:"r,attr"`
+	Type         string           `xml:"t,attr"`
+	Value        string           `xml:"v"`
+	InlineString xlsxInlineString `xml:"is"`
+}
+
+type xlsxInlineString struct {
+	PlainText string            `xml:"t"`
+	Runs      []xlsxRichTextRun `xml:"r"`
+}
+
+func (inline xlsxInlineString) Text() string {
+	if inline.PlainText != "" {
+		return inline.PlainText
+	}
+
+	var sb strings.Builder
+	for _, run := range inline.Runs {
+		sb.WriteString(run.Text)
+	}
+	return sb.String()
+}
+
+func parseXLSXWorksheet(data []byte, sharedStrings []string) ([][]string, error) {
+	var worksheet xlsxWorksheet
+	if err := xml.Unmarshal(data, &worksheet); err != nil {
+		return nil, fmt.Errorf("не удалось прочитать лист Excel: %w", err)
+	}
+
+	matrix := make([][]string, 0, len(worksheet.Rows))
+	for _, row := range worksheet.Rows {
+		values := make(map[int]string)
+		maxCol := -1
+		for _, cell := range row.Cells {
+			col := xlsxColumnIndex(cell.Ref)
+			if col < 0 {
+				continue
+			}
+			values[col] = xlsxCellText(cell, sharedStrings)
+			if col > maxCol {
+				maxCol = col
+			}
+		}
+
+		if maxCol < 0 {
+			matrix = append(matrix, nil)
+			continue
+		}
+
+		rowValues := make([]string, maxCol+1)
+		for col, value := range values {
+			rowValues[col] = value
+		}
+		matrix = append(matrix, rowValues)
+	}
+	return matrix, nil
+}
+
+func xlsxCellText(cell xlsxCell, sharedStrings []string) string {
+	switch cell.Type {
+	case "s":
+		index, err := strconv.Atoi(strings.TrimSpace(cell.Value))
+		if err == nil && index >= 0 && index < len(sharedStrings) {
+			return sharedStrings[index]
+		}
+		return ""
+	case "inlineStr":
+		return cell.InlineString.Text()
+	default:
+		return cell.Value
+	}
+}
+
+func xlsxColumnIndex(ref string) int {
+	if ref == "" {
+		return -1
+	}
+
+	result := 0
+	seenLetter := false
+	for _, char := range ref {
+		if char >= 'A' && char <= 'Z' {
+			result = result*26 + int(char-'A'+1)
+			seenLetter = true
+			continue
+		}
+		if char >= 'a' && char <= 'z' {
+			result = result*26 + int(char-'a'+1)
+			seenLetter = true
+			continue
+		}
+		break
+	}
+	if !seenLetter {
+		return -1
+	}
+	return result - 1
+}
+
+func cleaningScheduleFromMatrix(matrix [][]string, loc *time.Location) ([]CleaningWeek, error) {
+	if len(matrix) == 0 {
+		return nil, fmt.Errorf("таблица пустая")
+	}
+
+	headers := xlsxHeaderIndexes(matrix[0])
+	weekCol, okWeek := headers["week_start"]
+	leftCol, okLeft := headers["user_id_a"]
+	rightCol, okRight := headers["user_id_b"]
+	if !okWeek || !okLeft || !okRight {
+		return nil, fmt.Errorf("нужны колонки: week_start, user_id_a, user_id_b")
+	}
+
+	weeks := make([]CleaningWeek, 0, len(matrix)-1)
+	seenWeeks := make(map[string]bool)
+	for i, row := range matrix[1:] {
+		if xlsxRowEmpty(row) {
+			continue
+		}
+
+		rowNumber := i + 2
+		weekStart, err := parseCleaningScheduleWeekStart(xlsxValue(row, weekCol), loc)
+		if err != nil {
+			return nil, fmt.Errorf("строка %d: %w", rowNumber, err)
+		}
+		if weekStart.Weekday() != time.Monday {
+			return nil, fmt.Errorf("строка %d: дата %s должна быть понедельником", rowNumber, weekStart.Format("2006-01-02"))
+		}
+
+		weekKey := weekStart.Format("2006-01-02")
+		if seenWeeks[weekKey] {
+			return nil, fmt.Errorf("строка %d: неделя %s дублируется", rowNumber, weekKey)
+		}
+		seenWeeks[weekKey] = true
+
+		leftID, err := parseCleaningScheduleUserID(xlsxValue(row, leftCol))
+		if err != nil {
+			return nil, fmt.Errorf("строка %d, user_id_a: %w", rowNumber, err)
+		}
+		rightID, err := parseCleaningScheduleUserID(xlsxValue(row, rightCol))
+		if err != nil {
+			return nil, fmt.Errorf("строка %d, user_id_b: %w", rowNumber, err)
+		}
+		if leftID == rightID {
+			return nil, fmt.Errorf("строка %d: в паре должны быть два разных пользователя", rowNumber)
+		}
+
+		weeks = append(weeks, CleaningWeek{
+			WeekStart: weekKey,
+			Users:     []int64{leftID, rightID},
+		})
+	}
+
+	sortCleaningSchedule(weeks, loc)
+	return weeks, nil
+}
+
+func xlsxHeaderIndexes(row []string) map[string]int {
+	headers := make(map[string]int)
+	for i, value := range row {
+		key := strings.ToLower(strings.TrimSpace(value))
+		if key != "" {
+			headers[key] = i
+		}
+	}
+	return headers
+}
+
+func xlsxRowEmpty(row []string) bool {
+	for _, value := range row {
+		if strings.TrimSpace(value) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func xlsxValue(row []string, index int) string {
+	if index < 0 || index >= len(row) {
+		return ""
+	}
+	return strings.TrimSpace(row[index])
+}
+
+func parseCleaningScheduleWeekStart(value string, loc *time.Location) (time.Time, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, fmt.Errorf("дата недели пустая")
+	}
+
+	if parsed, err := time.ParseInLocation("2006-01-02", value, loc); err == nil {
+		return parsed, nil
+	}
+	if parsed, err := time.ParseInLocation("02.01.2006", value, loc); err == nil {
+		return parsed, nil
+	}
+	if parsed, err := time.ParseInLocation(time.RFC3339, value, loc); err == nil {
+		return parsed, nil
+	}
+	if serial, err := strconv.ParseFloat(value, 64); err == nil {
+		days := int(serial)
+		if days > 0 {
+			return time.Date(1899, 12, 30, 0, 0, 0, 0, loc).AddDate(0, 0, days), nil
+		}
+	}
+
+	return time.Time{}, fmt.Errorf("дата %q должна быть в формате YYYY-MM-DD", value)
+}
+
+func parseCleaningScheduleUserID(value string) (int64, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, fmt.Errorf("Telegram ID пустой")
+	}
+
+	id, err := strconv.ParseInt(value, 10, 64)
+	if err == nil {
+		return id, nil
+	}
+
+	if number, err := strconv.ParseFloat(value, 64); err == nil {
+		id := int64(number)
+		if number != float64(id) {
+			return 0, fmt.Errorf("Telegram ID должен быть целым числом")
+		}
+		return id, nil
+	}
+
+	return 0, fmt.Errorf("Telegram ID должен быть числом")
 }
 
 func adminLogsText(limit int) string {
@@ -2011,13 +2993,14 @@ func helpText(admin bool) string {
 	if admin {
 		return strings.Join([]string{
 			"Команды администратора:",
-			"Кнопки меню: Календарь, Помощь, Фотоотчет, Пользователи, Логи, Отладка уборки.",
+			"Кнопки меню: Календарь, Помощь, Фотоотчет, Пользователи, Логи, Отладка уборки, Админ.",
 			"/help — показать список команд",
 			"/start — сохранить или обновить информацию о себе",
 			"/calendar — показать свое расписание уборок",
 			"/list — показать администраторов и зарегистрированных пользователей",
 			"/logs — показать последние логи бота",
 			"/debug_cleaning — отладка напоминаний об уборке",
+			"/admin — админские операции с пользователями и расписанием",
 			"",
 			"Напоминания об уборке приходят автоматически по расписанию.",
 			"После уборки отправьте фото заполненного листка прямо в чат с ботом.",
@@ -2039,7 +3022,6 @@ func helpText(admin bool) string {
 // Показать список
 func showUsers(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
 	mu.Lock()
-	defer mu.Unlock()
 
 	var sb strings.Builder
 	sb.WriteString("Администраторы:\n")
@@ -2058,8 +3040,10 @@ func showUsers(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, config Config) {
 	for _, u := range store.Users {
 		sb.WriteString(fmt.Sprintf("• %s\n", formatUserWithID(u)))
 	}
+	text := sb.String()
+	mu.Unlock()
 
-	sendMenuMessage(bot, msg, sb.String(), config)
+	sendMenuMessage(bot, msg, text, config)
 }
 
 func formatAdmin(adminID int64) string {
